@@ -47,6 +47,7 @@ import functools
 import glob
 import hashlib
 import html
+import inspect
 import json
 import logging
 import os
@@ -55,6 +56,7 @@ import shutil
 import time
 import weakref
 import zipfile
+from collections import OrderedDict
 from datetime import datetime, timedelta, timezone
 from io import BytesIO, StringIO
 from types import SimpleNamespace
@@ -81,6 +83,7 @@ from telegram.ext import (
     CommandHandler,
     ContextTypes,
     MessageHandler,
+    MessageReactionHandler,
     filters,
 )
 
@@ -162,42 +165,212 @@ INTRO_HOLD = 4              # "morph" mode: how long SENIOR stays before it fade
 INTRO_FADE_DELAY = 0.7      # "morph" mode: seconds per fade step
 INTRO_DOT_DELAY = 0.5       # seconds between the dots
 
-# ── Texts (edit freely) ───────────────────────────────────────────────────────
-WELCOME_HEAD = "أهلاً بيك في <b>Semi Senior</b> ❤️‍🔥"
-WELCOME_TEXT = f"{WELCOME_HEAD}\n\nاضغط على الزرار اللي تحت عشان تحجز معانا، وهنسألك كام سؤال سريع."
-CLOSED_TEXT = "🔒 الحجز مقفول دلوقتي، هنبلغكم لما يفتح تاني ❤️‍🔥"
-BOOK_BTN = "أحجز معانا ❤️‍🔥"
-STATUS_BTN = "🔎 حالة طلبي"
-BACK_BTN = "الرجوع"
-CONFIRM_BTN = "أضغط لتأكيد البيانات"
-RESEND_BTN = "📤 ابعت صورة جديدة"
-USE_USERNAME_BTN = "استخدم @{u} بتاعي"
-EDIT_BTN = "✏️ طلب تعديل"
+# ── Texts ─────────────────────────────────────────────────────────────────────
+# Every wording the bot says lives in the registry below (key -> default text). Admins can change any of them from
+# inside Telegram: react ✍️ to a message the bot sent (or send /texts). The new wording is saved in the bot's data
+# file (DATA["settings"]["texts"]) and backed up with everything else; the defaults here are used when nothing was
+# changed. {placeholders} are filled in by the code. kind "html" = Telegram HTML (formatting is kept),
+# kind "plain" = buttons / pop-ups / menu (no formatting possible).
+ITEMS = ["هودي", "بيسبول"]
+SIZES = ["S", "M", "L", "XL"]
+ITEM_EMOJI = {"هودي": "🧥", "بيسبول": "⚾"}
+SIZE_EMOJI = "📏"
 
-Q_NAME = "أي هو أسمك الكامل"
-Q_USERNAME = "أي هو اليوزر بتاعك على التليجرام"
-Q_PHONE = "أي هو رقم تليفون"
-Q_ITEM = "نفسك فأي؟!"
-Q_SIZE = "أي هو مقاسك؟"
-SIZE_NOTE = f'تقدر تعرف دليل المقاسات من <b><a href="{SIZE_GUIDE_URL}">اللينك ده</a></b>'
-Q_PHOTO = "أبعت صورة/سكرين شوت بتمام إرسال المبلغ المطلوب"
-Q_RESEND = "أبعت صورة/سكرين شوت التحويل الجديدة 📷"
+QUESTION_STEPS = ["name", "username", "phone", "item", "size", "pack", "photo"]
+STEPS = QUESTION_STEPS + ["confirm"]
 
-SUBMITTED_TEXT = "تم استلام طلبك ✅\nهيتم مراجعته من الإدارة وهنبلغك بالنتيجة ❤️‍🔥"
-ACCEPTED_TEXT = "تم قبول حجزك ✅\nشكراً ليك ❤️‍🔥"
-ACCEPT_BTN = "✅ قبول"
-REJECT_BTN = "❌ رفض"
+G_WELCOME = "🏠 الترحيب والأزرار"
+G_QUESTIONS = "❓ أسئلة الحجز"
+G_PACKS = "🎁 الباكات"
+G_REJECT = "🚫 أسباب الرفض"
+G_STATUS = "🧾 الإيصال والحالة"
+G_ERRORS = "⚠️ رسائل الخطأ والتنبيهات"
+G_EDITREQ = "✏️ طلب التعديل"
+G_ADMINCARD = "📥 كارت الأدمن والجروب"
+G_ADMINCMD = "🛠 ردود أوامر الأدمن"
+G_ALERTS = "🔔 تنبيهات الأدمن"
+G_MENU = "📋 قايمة الأوامر"
+G_CSV = "📄 أعمدة ملف CSV"
+G_EXCEL = "📊 ملف الإكسل"
 
-# key -> (admin button, text the student sees, can the student re-send the screenshot?)
-REJECT_REASONS = {
-    "blur":     ("📷 الصورة مش واضحة", "الصورة اللي بعتها مش واضحة", True),
-    "amount":   ("💰 المبلغ ناقص", "المبلغ المحوّل أقل من المطلوب", True),
-    "notfound": ("🔎 التحويل مش ظاهر", "معرفناش نلاقي التحويل بالصورة دي", True),
-    "final":    ("🚫 رفض نهائي", "تم رفض الطلب", False),
+_PH = re.compile(r"\{(\w+)\}")
+_TEXT_DEFS: dict = {}
+_TEXT_GROUPS: list = []
+
+# what each {placeholder} means (shown to the admin while editing)
+_VD = {
+    "id": "رقم الطلب", "name": "الاسم", "username": "اليوزر", "phone": "رقم التليفون", "item": "الطلب (هودي/بيسبول)",
+    "item_emoji": "إيموجي الطلب", "size": "المقاس", "pack": "الباك", "fields": "بيانات الطلب (الاسم/اليوزر/الرقم/...)",
+    "title": "العنوان", "status": "الحالة", "time": "الوقت", "reason": "السبب", "who": "اسم الأدمن",
+    "user_id": "ID التليجرام بتاع الطالب", "full_name": "اسم حساب الطالب", "acct": "@يوزر الحساب (لو موجود)",
+    "n": "العدد", "total": "الإجمالي", "bar": "شريط التقدم", "head": "الجزء الأول (العنوان)", "u": "اليوزر",
+    "size_guide_url": "لينك دليل المقاسات", "emoji": "الإيموجي", "short": "الاسم المختصر", "price": "السعر",
+    "count": "العدد", "limit": "الحد", "label": "الاسم", "value": "القيمة", "before": "القيمة قبل", "after": "القيمة بعد",
+    "body": "التفاصيل", "e": "تفاصيل الخطأ", "result": "النتيجة", "users": "عدد المستخدمين", "apps": "عدد الطلبات",
+    "pending": "المعلقة", "accepted": "المقبولة", "rejected": "المرفوضة", "drafts": "الاستمارات المفتوحة",
+    "last_backup": "آخر نسخة احتياطية", "state": "مفتوح / مقفول", "acc": "المقبول", "pen": "المعلق",
+    "money": "المبلغ", "hours": "الساعات", "max": "الحد الأقصى", "items": "الأصناف", "sizes": "المقاسات",
+    "taken": "المحجوز", "edits": "عدد التعديلات", "streak": "عدد المرات", "when": "قبل كده / بعد كده",
+    "limits": "قايمة الحدود",
+}
+_SAMPLES = {
+    "id": "12", "name": "محمد أحمد", "username": "@example", "phone": "01012345678", "item": "هودي", "item_emoji": "🧥",
+    "size": "L", "pack": " / 🎁 الصغير", "title": "📥 <b>طلب حجز</b>", "status": "⏳ قيد المراجعة",
+    "time": "01/12/2026 14:30", "reason": "الصورة مش واضحة", "who": "الأدمن", "full_name": "محمد أحمد",
+    "acct": " (@example)", "n": "3", "total": "7", "bar": "▰▰▰▱▱▱▱", "head": "أهلاً بيك", "u": "example",
+    "emoji": "🎁", "short": "الصغير", "price": "25", "count": "2", "limit": "30", "label": "الاسم", "value": "هودي",
+    "before": "هودي", "after": "بيسبول", "body": "⬅️ قبل: هودي\n➡️ بعد: بيسبول", "e": "خطأ تجريبي", "result": "failed",
+    "users": "120", "apps": "85", "pending": "5", "accepted": "70", "rejected": "10", "drafts": "4",
+    "last_backup": "01/12/2026 14:30", "state": "مفتوح 🔓", "acc": "10", "pen": "3", "money": "1200", "hours": "6",
+    "max": "5", "items": "هودي أو بيسبول", "sizes": "S / M / L / XL", "taken": "12", "edits": "1", "streak": "3",
+    "when": "قبل كده", "limits": "🧥 هودي L: 12/30",
+    "fields": "👤 الاسم: محمد أحمد\n✈️ اليوزر: @example\n📱 رقم التليفون: 01012345678\n🧥 الطلب: هودي\n📏 المقاس: L",
 }
 
-Q_PACK = "نفسك فأنهي باك؟"
-PACKS_TEXT = """★سعر الباك الصغير 25ج
+
+def _auto_max(key: str, cap: bool) -> int:
+    if key.endswith("_btn") or key == "edit_btn_field" or (key.startswith("pack_") and key.endswith("_short")):
+        return 60
+    if key.startswith(("popup_", "edit_err_")):
+        return 190
+    if key.startswith("cmd_"):
+        return 250
+    return 450 if cap else 3000
+
+
+def _deftext(key: str, group: str, kind: str, default: str, vars: str = "", cap: bool = False) -> None:
+    """Registers an editable text. `vars` = the {placeholders} the code fills in (space separated)."""
+    names = tuple(vars.split())
+    found = set(_PH.findall(default))
+    assert found <= set(names), f"{key}: placeholders {found - set(names)} are not declared"
+    assert key not in _TEXT_DEFS, key
+    if group not in _TEXT_GROUPS:
+        _TEXT_GROUPS.append(group)
+    _TEXT_DEFS[key] = {"group": group, "kind": kind, "default": default, "vars": names, "maxlen": _auto_max(key, cap),
+                       "single": kind == "plain" and "\n" not in default}
+
+
+_USED: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()   # task -> [(key, rendered text)], for the ✍️ editor
+
+
+def _remember(key: str, out: str) -> None:
+    try:
+        task = asyncio.current_task()
+    except RuntimeError:
+        return
+    if task is None:
+        return
+    used = _USED.get(task)
+    if used is None:
+        used = _USED[task] = []
+    used.append((key, out))
+    if len(used) > 300:
+        del used[:100]
+
+
+def _tpl_of(key: str) -> str:
+    """The wording in use: the admins' version if they changed it, else the default."""
+    mine = (DATA["settings"].get("texts") or {}).get(key)
+    return mine if isinstance(mine, str) and mine.strip() else _TEXT_DEFS[key]["default"]
+
+
+def T(key: str, **kw) -> str:
+    """The text for `key` with its {placeholders} filled in (a placeholder the code didn't give is left as typed)."""
+    out = _PH.sub(lambda m: str(kw[m.group(1)]) if m.group(1) in kw else m.group(0), _tpl_of(key))
+    _remember(key, out)
+    return out
+
+
+class _TextMap(dict):
+    """A dict whose values are editable texts: _TextMap("edit_label_", ("name", ...))["name"] -> T("edit_label_name")."""
+    def __init__(self, prefix: str, keys):
+        super().__init__((k, None) for k in keys)
+        self._prefix = prefix
+
+    def __getitem__(self, k):
+        dict.__getitem__(self, k)
+        return T(self._prefix + k)
+
+    def get(self, k, default=None):
+        return self[k] if k in self else default
+
+    def items(self):
+        return [(k, self[k]) for k in self]
+
+    def values(self):
+        return [self[k] for k in self]
+
+
+class _Pack(dict):
+    """A pack: emoji and price are fixed here, the names are editable texts (pack_<key>_name / pack_<key>_short)."""
+    def __init__(self, key: str, emoji: str, price: int):
+        super().__init__(emoji=emoji, price=price)
+        self._key = key
+
+    def __getitem__(self, f):
+        if f in ("name", "short"):
+            return T(f"pack_{self._key}_{f}")
+        return super().__getitem__(f)
+
+    def get(self, f, default=None):
+        try:
+            return self[f]
+        except KeyError:
+            return default
+
+
+class _RejectReasons:
+    """key -> (admin button, text the student sees, can the student re-send the screenshot?)"""
+    _CAN_RESEND = {"blur": True, "amount": True, "notfound": True, "final": False}
+
+    def __getitem__(self, k):
+        return (T(f"reject_{k}_btn"), T(f"reject_{k}_text"), self._CAN_RESEND[k])
+
+    def __contains__(self, k):
+        return k in self._CAN_RESEND
+
+    def __iter__(self):
+        return iter(self._CAN_RESEND)
+
+    def keys(self):
+        return list(self._CAN_RESEND)
+
+    def items(self):
+        return [(k, self[k]) for k in self._CAN_RESEND]
+
+
+REJECT_REASONS = _RejectReasons()
+PACKS = {"small": _Pack("small", "🎁", 25), "glasses": _Pack("glasses", "👓", 75),
+         "cap": _Pack("cap", "🧢", 90), "large": _Pack("large", "👑", 140)}
+PACK_ORDER = list(PACKS)
+EDIT_LABELS = _TextMap("edit_label_", ("name", "username", "phone", "item", "size", "pack", "photo"))
+
+# ── welcome, buttons ──
+_deftext("welcome_head", G_WELCOME, "html", "أهلاً بيك في <b>Semi Senior</b> ❤️‍🔥")
+_deftext("welcome_text", G_WELCOME, "html", "{head}\n\nاضغط على الزرار اللي تحت عشان تحجز معانا، وهنسألك كام سؤال سريع.", "head")
+_deftext("closed_text", G_WELCOME, "html", "🔒 الحجز مقفول دلوقتي، هنبلغكم لما يفتح تاني ❤️‍🔥")
+_deftext("book_btn", G_WELCOME, "plain", "أحجز معانا ❤️‍🔥")
+_deftext("status_btn", G_WELCOME, "plain", "🔎 حالة طلبي")
+_deftext("back_btn", G_WELCOME, "plain", "الرجوع")
+_deftext("confirm_btn", G_WELCOME, "plain", "أضغط لتأكيد البيانات")
+_deftext("resend_btn", G_WELCOME, "plain", "📤 ابعت صورة جديدة")
+_deftext("use_username_btn", G_WELCOME, "plain", "استخدم @{u} بتاعي", "u")
+_deftext("edit_btn", G_WELCOME, "plain", "✏️ طلب تعديل")
+_deftext("edit_btn_field", G_WELCOME, "plain", "✏️ {label}", "label")
+_deftext("accept_btn", G_WELCOME, "plain", "✅ قبول")
+_deftext("reject_btn", G_WELCOME, "plain", "❌ رفض")
+_deftext("pack_btn", G_WELCOME, "plain", "{emoji} {short} — {price}ج", "emoji short price")
+
+# ── the questions ──
+_deftext("progress", G_QUESTIONS, "html", "الخطوة {n} من {total}  {bar}", "n total bar", cap=True)
+_deftext("q_name", G_QUESTIONS, "html", "أي هو أسمك الكامل")
+_deftext("q_username", G_QUESTIONS, "html", "أي هو اليوزر بتاعك على التليجرام")
+_deftext("q_phone", G_QUESTIONS, "html", "أي هو رقم تليفون")
+_deftext("q_item", G_QUESTIONS, "html", "نفسك فأي؟!")
+_deftext("q_size", G_QUESTIONS, "html", "أي هو مقاسك؟")
+_deftext("size_note", G_QUESTIONS, "html", 'تقدر تعرف دليل المقاسات من <b><a href="{size_guide_url}">اللينك ده</a></b>', "size_guide_url")
+_deftext("q_pack", G_QUESTIONS, "html", "نفسك فأنهي باك؟")
+_deftext("packs_text", G_QUESTIONS, "html", """★سعر الباك الصغير 25ج
 ★المحتوي :
 ميدالية 10
 بريسلت 4
@@ -212,24 +385,239 @@ PACKS_TEXT = """★سعر الباك الصغير 25ج
 
 ★سعر الباك الكبير 140ج
 ★المحتوي :
-الباك الصغير + كاب و نظارة"""
-# key -> button emoji, full name (receipts), short name (buttons/status), price in EGP
-PACKS = {
-    "small":   {"emoji": "🎁", "name": "الباك الصغير", "short": "الصغير", "price": 25},
-    "glasses": {"emoji": "👓", "name": 'الباك المتوسط "نظارة"', "short": "المتوسط (نظارة)", "price": 75},
-    "cap":     {"emoji": "🧢", "name": 'الباك المتوسط "كاب"', "short": "المتوسط (كاب)", "price": 90},
-    "large":   {"emoji": "👑", "name": "الباك الكبير", "short": "الكبير", "price": 140},
-}
-PACK_ORDER = list(PACKS)
+الباك الصغير + كاب و نظارة""")
+_deftext("q_photo", G_QUESTIONS, "html", "أبعت صورة/سكرين شوت بتمام إرسال المبلغ المطلوب")
+_deftext("q_resend", G_QUESTIONS, "html", "أبعت صورة/سكرين شوت التحويل الجديدة 📷")
+_deftext("confirm_title", G_QUESTIONS, "html", "راجع بياناتك قبل التأكيد", cap=True)
+_deftext("submitted_text", G_QUESTIONS, "html", "تم استلام طلبك ✅\nهيتم مراجعته من الإدارة وهنبلغك بالنتيجة ❤️‍🔥")
+_deftext("accepted_text", G_QUESTIONS, "html", "تم قبول حجزك ✅\nشكراً ليك ❤️‍🔥")
 
-ITEMS = ["هودي", "بيسبول"]
-SIZES = ["S", "M", "L", "XL"]
-ITEM_EMOJI = {"هودي": "🧥", "بيسبول": "⚾"}
-SIZE_EMOJI = "📏"
+# ── pack names ──
+_deftext("pack_small_name", G_PACKS, "plain", "الباك الصغير")
+_deftext("pack_small_short", G_PACKS, "plain", "الصغير")
+_deftext("pack_glasses_name", G_PACKS, "plain", 'الباك المتوسط "نظارة"')
+_deftext("pack_glasses_short", G_PACKS, "plain", "المتوسط (نظارة)")
+_deftext("pack_cap_name", G_PACKS, "plain", 'الباك المتوسط "كاب"')
+_deftext("pack_cap_short", G_PACKS, "plain", "المتوسط (كاب)")
+_deftext("pack_large_name", G_PACKS, "plain", "الباك الكبير")
+_deftext("pack_large_short", G_PACKS, "plain", "الكبير")
+_deftext("pack_line", G_PACKS, "html", "{emoji} الباك: {name} — {price}ج", "emoji name price", cap=True)
 
-QUESTION_STEPS = ["name", "username", "phone", "item", "size", "pack", "photo"]
-STEPS = QUESTION_STEPS + ["confirm"]
-EDIT_LABELS = {"name": "الاسم", "username": "اليوزر", "phone": "الرقم", "item": "الطلب", "size": "المقاس", "pack": "الباك", "photo": "الصورة"}
+# ── rejection reasons ──
+_deftext("reject_blur_btn", G_REJECT, "plain", "📷 الصورة مش واضحة")
+_deftext("reject_blur_text", G_REJECT, "plain", "الصورة اللي بعتها مش واضحة")
+_deftext("reject_amount_btn", G_REJECT, "plain", "💰 المبلغ ناقص")
+_deftext("reject_amount_text", G_REJECT, "plain", "المبلغ المحوّل أقل من المطلوب")
+_deftext("reject_notfound_btn", G_REJECT, "plain", "🔎 التحويل مش ظاهر")
+_deftext("reject_notfound_text", G_REJECT, "plain", "معرفناش نلاقي التحويل بالصورة دي")
+_deftext("reject_final_btn", G_REJECT, "plain", "🚫 رفض نهائي")
+_deftext("reject_final_text", G_REJECT, "plain", "تم رفض الطلب")
+
+# ── receipt, status ──
+_deftext("fields", G_STATUS, "html",
+         "👤 الاسم: {name}\n✈️ اليوزر: {username}\n📱 رقم التليفون: {phone}\n{item_emoji} الطلب: {item}\n📏 المقاس: {size}",
+         "name username phone item_emoji item size", cap=True)
+_deftext("receipt", G_STATUS, "html", "🧾 <b>{title}</b>\n━━━━━━━━━━━━━━\n{fields}\n━━━━━━━━━━━━━━", "title fields", cap=True)
+_deftext("receipt_title", G_STATUS, "html", "طلب الحجز #{id}", "id", cap=True)
+_deftext("status_pending", G_STATUS, "plain", "⏳ قيد المراجعة", cap=True)
+_deftext("status_accepted", G_STATUS, "plain", "✅ تم القبول", cap=True)
+_deftext("status_rejected", G_STATUS, "plain", "❌ مرفوض", cap=True)
+_deftext("status_short_pending", G_STATUS, "plain", "⏳ قيد المراجعة", cap=True)
+_deftext("status_short_accepted", G_STATUS, "plain", "✅ مقبول", cap=True)
+_deftext("status_short_rejected", G_STATUS, "plain", "❌ مرفوض", cap=True)
+_deftext("status_none", G_STATUS, "html", "مفيش طلبات متسجلة بإسمك لسه 🤷")
+_deftext("status_title", G_STATUS, "html", "🔎 <b>حالة طلباتك</b>\n━━━━━━━━━━━━━━")
+_deftext("status_block", G_STATUS, "html", "🧾 <b>طلب #{id}</b> — {item_emoji} {item} / {size}{pack}\n{status}\n🕒 {time}",
+         "id item_emoji item size pack status time")
+_deftext("reject_msg", G_STATUS, "html", "❌ طلبك #{id} اترفض\nالسبب: {reason}", "id reason")
+_deftext("reject_resend_hint", G_STATUS, "html", "مش لازم تعبّي البيانات من الأول — ابعت صورة جديدة بس 👇")
+_deftext("reject_final_hint", G_STATUS, "html", "لو فاكر إن في غلط تواصل معانا.")
+_deftext("edit_label_name", G_STATUS, "plain", "الاسم")
+_deftext("edit_label_username", G_STATUS, "plain", "اليوزر")
+_deftext("edit_label_phone", G_STATUS, "plain", "الرقم")
+_deftext("edit_label_item", G_STATUS, "plain", "الطلب")
+_deftext("edit_label_size", G_STATUS, "plain", "المقاس")
+_deftext("edit_label_pack", G_STATUS, "plain", "الباك")
+_deftext("edit_label_photo", G_STATUS, "plain", "الصورة")
+
+# ── pop-ups and warnings the student sees ──
+_deftext("popup_unavailable", G_ERRORS, "plain", "مش متاح دلوقتي")
+_deftext("popup_closed", G_ERRORS, "plain", "الحجز مقفول دلوقتي 🔒")
+_deftext("popup_session", G_ERRORS, "plain", "الجلسة انتهت، ابعت /start من جديد 🙏")
+_deftext("popup_old_question", G_ERRORS, "plain", "السؤال ده قديم")
+_deftext("popup_size_full", G_ERRORS, "plain", "المقاس ده خلص ❌ اختار مقاس تاني")
+_deftext("popup_username_bad", G_ERRORS, "plain", "اليوزر ده مش مقبول، اكتبه بإيدك 🙏")
+_deftext("popup_closed_saved", G_ERRORS, "plain", "الحجز اتقفل 🔒 بياناتك محفوظة وهنبلغكم لما يفتح.")
+_deftext("popup_dup_phone", G_ERRORS, "plain", "الرقم ده عليه طلب مسجل بالفعل (#{id}) 🙏 لو محتاج تعدّل كلّم الإدارة.", "id")
+_deftext("popup_dup_photo", G_ERRORS, "plain", "الصورة دي اتبعتت قبل كده 🙏 ابعت صورة التحويل الخاصة بيك.")
+_deftext("popup_save_error", G_ERRORS, "plain", "حصلت مشكلة وإحنا بنسجل بياناتك، جرب تاني كمان شوية 🙏")
+_deftext("warn_use_buttons", G_ERRORS, "html", "اختار من الأزرار اللي تحت 👇")
+_deftext("warn_name", G_ERRORS, "html", "ابعت اسمك الكامل (على الأقل اسمك واسم أبوك) 🙏")
+_deftext("warn_username", G_ERRORS, "html", "اليوزر مش مظبوط 🙏\nلازم يبقى حروف إنجليزي وأرقام و _ (من 5 لـ 32 حرف). ابعته تاني.")
+_deftext("warn_phone", G_ERRORS, "html", "الرقم مش مظبوط 🙏 ابعته تاني (أرقام بس).")
+_deftext("warn_dup_phone", G_ERRORS, "html", "الرقم ده عليه طلب مسجل بالفعل (#{id}) 🙏\nلو محتاج تعدّل أو تحجز حاجة تانية كلّم الإدارة.", "id")
+_deftext("warn_photo_only", G_ERRORS, "html", "الصورة بس هي المقبولة هنا 🙏 ابعت صورة/سكرين شوت التحويل.")
+_deftext("warn_press_above", G_ERRORS, "html", "اضغط على أحد الأزرار اللي فوق 👆")
+_deftext("warn_dup_photo_resend", G_ERRORS, "html", "الصورة دي اتبعتت قبل كده 🙏 ابعت صورة التحويل الجديدة الخاصة بيك.")
+_deftext("warn_dup_photo", G_ERRORS, "html", "الصورة دي اتبعتت قبل كده في طلب تاني 🙏\nابعت صورة التحويل الخاصة بيك.")
+_deftext("warn_image_not_needed", G_ERRORS, "html", "الصورة مش مطلوبة دلوقتي، جاوب على السؤال اللي فوق 🙏")
+_deftext("warn_answer_above", G_ERRORS, "html", "جاوب على السؤال اللي فوق 🙏")
+_deftext("resend_not_needed", G_ERRORS, "html", "الطلب ده مش محتاج صورة جديدة دلوقتي.")
+_deftext("resend_done", G_ERRORS, "html", "✅ وصلتنا الصورة الجديدة لطلب #{id}\nهنراجعها ونبلغك ❤️‍🔥", "id")
+
+# ── corrections after submitting ──
+_deftext("edit_value_pack", G_EDITREQ, "html", "{emoji} {name} — {price}ج", "emoji name price")
+_deftext("editpick", G_EDITREQ, "html", "✏️ <b>تعديل طلب #{id}</b>\n━━━━━━━━━━━━━━\n{fields}\n━━━━━━━━━━━━━━\nاختار اللي عايز تعدله 👇", "id fields")
+_deftext("edit_in_form", G_EDITREQ, "html", "إنت في نص تعبئة الحجز 🙏 كمّله الأول، أو ابعت /start عشان تبدأ من جديد.")
+_deftext("edit_none", G_EDITREQ, "html", "مفيش طلب تقدر تعدّله دلوقتي 🤷\nالتعديل متاح للطلبات اللي قيد المراجعة أو المقبولة.")
+_deftext("edit_which", G_EDITREQ, "html", "✏️ <b>أنهي طلب عايز تعدّله؟</b>")
+_deftext("edit_head", G_EDITREQ, "html", "✏️ <b>تعديل {label} — طلب #{id}</b>", "label id")
+_deftext("edit_current", G_EDITREQ, "html", "الحالي: {value}", "value")
+_deftext("edit_ask_new", G_EDITREQ, "html", "ابعت القيمة الجديدة 👇")
+_deftext("edit_err_gone", G_EDITREQ, "plain", "التعديل مش متاح دلوقتي")
+_deftext("edit_err_limit", G_EDITREQ, "plain", "وصلت للحد الأقصى من التعديلات، كلّم الإدارة 🙏")
+_deftext("edit_err_same", G_EDITREQ, "plain", "دي نفس القيمة الحالية 🙏")
+_deftext("edit_err_full", G_EDITREQ, "plain", "ده خلص ❌ اختار حاجة تانية")
+_deftext("edit_err_dup_phone", G_EDITREQ, "plain", "الرقم ده عليه طلب تاني مسجل 🙏 كلّم الإدارة.")
+_deftext("edit_err_dup_photo", G_EDITREQ, "plain", "الصورة دي اتبعتت قبل كده 🙏 ابعت صورة التحويل الخاصة بيك.")
+_deftext("edit_err_error", G_EDITREQ, "plain", "حصلت مشكلة وإحنا بنسجل التعديل، جرب تاني كمان شوية 🙏")
+_deftext("edit_done", G_EDITREQ, "html", "✅ تم تعديل {label} في طلب #{id}\nالإدارة اتبلغت بالتعديل ❤️‍🔥", "label id")
+
+# ── admin cards, group post, decisions ──
+_deftext("admin_card", G_ADMINCARD, "html",
+         '{title} #{id}\n━━━━━━━━━━━━━━\n{fields}\n━━━━━━━━━━━━━━\n🆔 <a href="tg://user?id={user_id}">{full_name}</a>{acct}\n🕒 {time}',
+         "title id fields user_id full_name acct time", cap=True)
+_deftext("admin_card_edited", G_ADMINCARD, "html", "✏️ اتعدل {n} مرة", "n", cap=True)
+_deftext("decision_accepted", G_ADMINCARD, "html", "✅ تم القبول بواسطة {who} — {time}", "who time", cap=True)
+_deftext("decision_rejected", G_ADMINCARD, "html", "❌ تم الرفض بواسطة {who} — {time}\nالسبب: {reason}", "who time reason", cap=True)
+_deftext("title_resubmitted", G_ADMINCARD, "html", "🔁 <b>صورة جديدة لطلب</b>", cap=True)
+_deftext("title_new", G_ADMINCARD, "html", "📥 <b>طلب حجز جديد</b>", cap=True)
+_deftext("title_accepted_post", G_ADMINCARD, "html", "✅ <b>حجز مقبول</b>", cap=True)
+_deftext("title_admin_card", G_ADMINCARD, "html", "📥 <b>طلب حجز</b>", cap=True)
+_deftext("title_pending", G_ADMINCARD, "html", "📥 <b>طلب حجز معلق</b>", cap=True)
+_deftext("title_search", G_ADMINCARD, "html", "🔎 <b>طلب</b>", cap=True)
+_deftext("dup_before", G_ADMINCARD, "plain", "قبل كده", cap=True)
+_deftext("dup_after", G_ADMINCARD, "plain", "بعد كده", cap=True)
+_deftext("dup_title", G_ADMINCARD, "html", "⚠️ <b>نفس صورة التحويل دي اتبعتت من شخص تاني:</b>", cap=True)
+_deftext("dup_line", G_ADMINCARD, "html", "{head} — {status} — اتبعتت {when}", "head status when", cap=True)
+_deftext("dup_line_full", G_ADMINCARD, "html", "{head}\n   📱 {phone}\n   {status} · {time} · اتبعتت {when}", "head phone status time when")
+_deftext("more_n", G_ADMINCARD, "plain", "… و{n} كمان", "n", cap=True)
+_deftext("more_n_pointer", G_ADMINCARD, "plain", "… و{n} كمان — التفاصيل في الرسالة اللي تحت 👇", "n", cap=True)
+_deftext("dup_detail_title", G_ADMINCARD, "html", "⚠️ <b>طلب #{id} — نفس صورة التحويل اتبعتت من {count} شخص:</b>", "id count")
+_deftext("popup_denied", G_ADMINCARD, "plain", "مش مسموحلك تعمل كده")
+_deftext("popup_no_request", G_ADMINCARD, "plain", "الطلب ده مش موجود")
+_deftext("popup_decided", G_ADMINCARD, "plain", "الطلب ده اتقرر فيه بالفعل ({status})", "status")
+_deftext("popup_group_fail", G_ADMINCARD, "plain", "معرفتش أبعت للجروب — اتأكد إن البوت فيه وجرب تاني")
+_deftext("popup_done", G_ADMINCARD, "plain", "تم ✅")
+_deftext("edit_notice_photo", G_ADMINCARD, "html", "⬅️ قبل / ➡️ بعد: الصورتين تحت 👇")
+_deftext("edit_notice_values", G_ADMINCARD, "html", "⬅️ قبل: {before}\n➡️ بعد: {after}", "before after")
+_deftext("edit_notice", G_ADMINCARD, "html",
+         '✏️ <b>تعديل على طلب #{id}</b> (تعديل رقم {n})\n━━━━━━━━━━━━━━\n👤 {name}\n🆔 <a href="tg://user?id={user_id}">{full_name}</a>{acct}\n📌 الحالة: {status}\n📝 الحقل: <b>{label}</b>\n{body}\n━━━━━━━━━━━━━━\n🕒 {time}',
+         "id n name user_id full_name acct status label body time")
+_deftext("edit_before", G_ADMINCARD, "html", "⬅️ قبل", cap=True)
+_deftext("edit_after", G_ADMINCARD, "html", "➡️ بعد", cap=True)
+_deftext("edit_photo_caption", G_ADMINCARD, "html", "{label} — طلب #{id}", "label id", cap=True)
+
+# ── replies to admin commands ──
+_deftext("word_open", G_ADMINCMD, "plain", "مفتوح 🔓")
+_deftext("word_closed", G_ADMINCMD, "plain", "مقفول 🔒")
+_deftext("word_not_yet", G_ADMINCMD, "plain", "لسه")
+_deftext("word_accepted", G_ADMINCMD, "plain", "مقبول")
+_deftext("word_rejected", G_ADMINCMD, "plain", "مرفوض")
+_deftext("pending_none", G_ADMINCMD, "plain", "مفيش طلبات معلقة ✅")
+_deftext("pending_more", G_ADMINCMD, "plain", "فيه {n} طلب كمان — خلّص دول وابعت /pending تاني.", "n")
+_deftext("stats", G_ADMINCMD, "plain",
+         "👥 المستخدمين: {users}\n📋 الطلبات: {apps} — معلق {pending} · مقبول {accepted} · مرفوض {rejected}\n✍️ استمارات لسه بتتملي: {drafts}\n🗄 آخر نسخة احتياطية: {last_backup}",
+         "users apps pending accepted rejected drafts last_backup")
+_deftext("stats_paused", G_ADMINCMD, "plain", "⚠️ النسخ الاحتياطي واقف — الاستعادة فشلت (/restore)")
+_deftext("summary_title", G_ADMINCMD, "html", "📊 <b>ملخص الطلبات</b>")
+_deftext("summary_users", G_ADMINCMD, "html", "👥 المستخدمين: {n}", "n")
+_deftext("summary_apps", G_ADMINCMD, "html", "📋 الطلبات: {total} — ⏳ {pending} · ✅ {accepted} · ❌ {rejected}", "total pending accepted rejected")
+_deftext("summary_booking", G_ADMINCMD, "html", "🚪 الحجز: {state}", "state")
+_deftext("summary_item", G_ADMINCMD, "html", "{emoji} <b>{item}</b> — {total}", "emoji item total")
+_deftext("summary_size_row", G_ADMINCMD, "html", "{size}: {count}{limit}  (✅ {acc} · ⏳ {pen})", "size count limit acc pen")
+_deftext("summary_packs_title", G_ADMINCMD, "html", "🎁 <b>الباكات</b> (معلق + مقبول)")
+_deftext("summary_pack_row", G_ADMINCMD, "html", "{emoji} {short}: {count}  ({money}ج)", "emoji short count money")
+_deftext("summary_money", G_ADMINCMD, "html", "💰 إجمالي الباكات: {money}ج", "money")
+_deftext("export_usage", G_ADMINCMD, "plain", "استخدم: /export  أو  /export accepted  أو  pending  أو  rejected")
+_deftext("export_caption", G_ADMINCMD, "plain", "📄 {n} طلب", "n")
+_deftext("closed_msg", G_ADMINCMD, "plain", "🔒 الحجز اتقفل. اللي في نص الاستمارة بياناته محفوظة وهيكمل لما يفتح.")
+_deftext("opened_msg", G_ADMINCMD, "plain", "🔓 الحجز اتفتح.")
+_deftext("limits_none", G_ADMINCMD, "plain", "مفيش حدود متظبطة.")
+_deftext("limits_row", G_ADMINCMD, "plain", "{emoji} {item} {size}: {taken}/{limit}", "emoji item size taken limit")
+_deftext("limit_help", G_ADMINCMD, "plain",
+         "📦 الحدود الحالية (محجوز/الحد):\n{limits}\n\nلتحديد حد: /limit هودي L 30\nلإلغاء الحد: /limit هودي L off", "limits")
+_deftext("limit_syntax", G_ADMINCMD, "plain", "الصيغة: /limit هودي L 30   أو   /limit هودي L off")
+_deftext("limit_bad_item", G_ADMINCMD, "plain", "الطلب لازم يكون {items} والمقاس {sizes}.", "items sizes")
+_deftext("limit_removed", G_ADMINCMD, "plain", "✅ اتلغى حد {item} {size}.", "item size")
+_deftext("limit_set", G_ADMINCMD, "plain", "✅ حد {item} {size} = {limit} (محجوز دلوقتي {taken}).", "item size limit taken")
+_deftext("limit_bad_number", G_ADMINCMD, "plain", "الرقم لازم يكون عدد صحيح أو off.")
+_deftext("backup_paused", G_ADMINCMD, "plain", "⚠️ النسخ الاحتياطي واقف لأن آخر استعادة فشلت. جرب /restore الأول.")
+_deftext("backup_done", G_ADMINCMD, "plain", "تم رفع نسخة احتياطية ✅")
+_deftext("backup_failed", G_ADMINCMD, "plain", "❌ فشل رفع النسخة — شوف الـ logs.")
+_deftext("restore_done", G_ADMINCMD, "plain", "تمت الاستعادة ✅ ({users} مستخدم · {apps} طلب)", "users apps")
+_deftext("restore_none", G_ADMINCMD, "plain", "مفيش نسخة احتياطية متثبتة في جروب التخزين.")
+_deftext("restore_not_configured", G_ADMINCMD, "plain", "STORAGE_GROUP_ID مش متظبط.")
+_deftext("restore_failed", G_ADMINCMD, "plain", "❌ {result}", "result")
+_deftext("welcome_pic_hint", G_ADMINCMD, "plain", "ابعت الصورة الأول، وبعدين اعمل ريبلاي عليها بـ /setwelcome")
+_deftext("welcome_pic_set", G_ADMINCMD, "plain", "✅ الصورة دي هتظهر قبل رسالة الترحيب.")
+_deftext("welcome_pic_cleared", G_ADMINCMD, "plain", "✅ اتشالت صورة الترحيب.")
+_deftext("search_help", G_ADMINCMD, "plain",
+         "🔎 البحث:\n/search رقم الطلب  (مثال: /search 12)\n/search الاسم\n/search رقم التليفون\n/search @اليوزر\n/search ID التليجرام")
+_deftext("search_none", G_ADMINCMD, "plain", "مفيش نتايج 🤷")
+_deftext("search_found", G_ADMINCMD, "plain", "🔎 لقيت {n} نتيجة", "n")
+_deftext("search_found_more", G_ADMINCMD, "plain", "🔎 لقيت {n} نتيجة — هعرض أول {max}", "n max")
+_deftext("search_rest_title", G_ADMINCMD, "html", "باقي النتايج (دوّر برقم الطلب عشان تشوف الكارت):")
+_deftext("search_row", G_ADMINCMD, "html", "• #{id} — {name} — {status}", "id name status")
+_deftext("search_more", G_ADMINCMD, "html", "… و{n} كمان — دوّر بكلمة أدق", "n")
+_deftext("retry_sent", G_ADMINCMD, "plain", "🔁 اتبعت تاني: {apps} طلب · {edits} تعديل", "apps edits")
+_deftext("retry_left", G_ADMINCMD, "plain", "⚠️ لسه واصلش: {apps} طلب · {edits} تعديل — اتأكد إن كل أدمن داس /start للبوت.", "apps edits")
+_deftext("retry_none", G_ADMINCMD, "plain", "✅ مفيش حاجة معلقة.")
+
+# ── Excel file ──
+_deftext("excel_caption", G_EXCEL, "plain", "📊 {n} طلب مقبول", "n")
+_deftext("excel_none", G_EXCEL, "plain", "مفيش طلبات مقبولة لسه.")
+_deftext("excel_no_lib", G_EXCEL, "plain", "محتاج مكتبة openpyxl على السيرفر: ضيفها في requirements.txt (أو pip install openpyxl).")
+_deftext("excel_sheet_list", G_EXCEL, "plain", "المقبولين")
+_deftext("excel_sheet_summary", G_EXCEL, "plain", "الملخص")
+_deftext("excel_title", G_EXCEL, "plain", "ملخص الحجوزات المقبولة")
+_deftext("excel_total_apps", G_EXCEL, "plain", "عدد الطلبات المقبولة")
+_deftext("excel_total_money", G_EXCEL, "plain", "إجمالي الباكات (ج)")
+_deftext("excel_total", G_EXCEL, "plain", "الإجمالي")
+_deftext("excel_count", G_EXCEL, "plain", "العدد")
+_deftext("excel_price", G_EXCEL, "plain", "السعر")
+_deftext("excel_sizes_title", G_EXCEL, "plain", "الطلبات حسب المقاس")
+_deftext("excel_packs_title", G_EXCEL, "plain", "الباكات")
+
+# ── alerts to the admins ──
+_deftext("alert_backup_selfcheck", G_ALERTS, "plain", "⚠️ النسخة الاحتياطية اتبنت بس فشلت في الفحص الذاتي ومترفعتش:\n{e}", "e")
+_deftext("alert_backup_fail", G_ALERTS, "plain", "⚠️ النسخ الاحتياطي فشل {streak} مرات ورا بعض:\n{e}\nاتأكد إن البوت أدمن في جروب التخزين.", "streak e")
+_deftext("alert_pin_fail", G_ALERTS, "plain",
+         "⚠️ البوت رفع النسخة الاحتياطية بس معرفش يثبّتها في جروب التخزين.\nخلّيه أدمن وعنده صلاحية تثبيت الرسائل، وإلا الاستعادة بعد الريستارت مش هتلاقيها.")
+_deftext("reminder_title", G_ALERTS, "plain", "⏰ {n} طلب لسه معلق من أكتر من {hours} ساعة:", "n hours")
+_deftext("reminder_row", G_ALERTS, "plain", "#{id} — {name} ({time})", "id name time")
+_deftext("reminder_footer", G_ALERTS, "plain", "ابعت /pending عشان تراجعهم.")
+_deftext("startup_restore_failed", G_ALERTS, "plain", "⚠️ الاستعادة من جروب التخزين فشلت:\n{result}\nالنسخ الاحتياطي واقف لحد ما /restore تنجح.", "result")
+
+# ── the "/" command menu ──
+for _k, _d in (("start", "ابدأ الحجز"), ("status", "حالة طلبي"), ("edit_request", "طلب تعديل على حجزك"),
+               ("pending", "الطلبات المعلقة"), ("summary", "ملخص الطلبات والمقاسات"), ("stats", "أرقام سريعة"),
+               ("export", "تصدير الطلبات CSV"), ("open", "فتح الحجز"), ("close", "قفل الحجز"), ("limit", "حد المقاسات"),
+               ("backup", "نسخة احتياطية الآن"), ("restore", "استعادة"), ("setwelcome", "صورة الترحيب (ريبلاي على صورة)"),
+               ("clearwelcome", "شيل صورة الترحيب"), ("search", "بحث برقم الطلب / الاسم / الرقم / اليوزر"),
+               ("retry", "إعادة إرسال الإشعارات الفاشلة"), ("texts", "تعديل نصوص البوت ✍️"),
+               ("excel", "ملف Excel بالطلبات المقبولة"),
+               ("health", "حالة البوت"), ("intro", "إعداد ومعاينة إنترو ASCII")):
+    _deftext(f"cmd_{_k}", G_MENU, "plain", _d)
+
+# ── CSV column names ──
+for _i, _d in enumerate(("رقم الطلب", "الحالة", "تاريخ الطلب", "الاسم", "اليوزر", "رقم التليفون", "الطلب", "المقاس", "الباك",
+                         "سعر الباك", "ID التليجرام", "يوزر الحساب", "اتقرر بواسطة", "تاريخ القرار", "سبب الرفض",
+                         "مرات إعادة الإرسال")):
+    _deftext(f"csv_h{_i}", G_CSV, "plain", _d)
+_deftext("csv_status_pending", G_CSV, "plain", "قيد المراجعة")
+_deftext("csv_status_accepted", G_CSV, "plain", "مقبول")
+_deftext("csv_status_rejected", G_CSV, "plain", "مرفوض")
 NO_PREVIEW = LinkPreviewOptions(is_disabled=True)
 LINE = "━━━━━━━━━━━━━━"
 
@@ -254,7 +642,7 @@ def _fmt_time(iso) -> str:
 
 def _progress(step: str) -> str:
     n, total = QUESTION_STEPS.index(step) + 1, len(QUESTION_STEPS)
-    return f"الخطوة {n} من {total}  {'▰' * n}{'▱' * (total - n)}"
+    return T('progress', n=n, total=total, bar='▰' * n + '▱' * (total - n))
 
 
 def _item_label(item: str) -> str:
@@ -263,41 +651,36 @@ def _item_label(item: str) -> str:
 
 def _pack_label(key: str) -> str:
     p = PACKS[key]
-    return f"{p['emoji']} {p['short']} — {p['price']}ج"
+    return T('pack_btn', emoji=p['emoji'], short=p['short'], price=p['price'])
 
 
 def _pack_line(data: dict) -> str:
     p = PACKS.get(data.get("pack"))
-    return f"\n{p['emoji']} الباك: {_esc(p['name'])} — {p['price']}ج" if p else ""
+    return ("\n" + T('pack_line', emoji=p['emoji'], name=_esc(p['name']), price=p['price'])) if p else ""
 
 
 def _fields_html(data: dict) -> str:
     return (
-        f"👤 الاسم: {_esc(data['name'])}\n"
-        f"✈️ اليوزر: {_esc(data['username'])}\n"
-        f"📱 رقم التليفون: {_esc(data['phone'])}\n"
-        f"{ITEM_EMOJI.get(data['item'], '🧥')} الطلب: {_esc(data['item'])}\n"
-        f"📏 المقاس: {_esc(data['size'])}"
-        f"{_pack_line(data)}"
+        T('fields', name=_esc(data['name']), username=_esc(data['username']), phone=_esc(data['phone']), item_emoji=ITEM_EMOJI.get(data['item'], '🧥'), item=_esc(data['item']), size=_esc(data['size'])) + _pack_line(data)
     )
 
 
 def _status_line(rec: dict) -> str:
     if rec["status"] == "pending":
-        return "⏳ قيد المراجعة"
+        return T('status_pending')
     if rec["status"] == "accepted":
-        return "✅ تم القبول"
+        return T('status_accepted')
     reason = rec.get("reject_reason")
-    return "❌ مرفوض" + (f" — {_esc(reason)}" if reason else "")
+    return T('status_rejected') + (f" — {_esc(reason)}" if reason else "")
 
 
 def _receipt(data: dict, title: str, status_line: str = "") -> str:
-    out = f"🧾 <b>{title}</b>\n{LINE}\n{_fields_html(data)}\n{LINE}"
+    out = T('receipt', title=title, fields=_fields_html(data))
     return f"{out}\n{status_line}" if status_line else out
 
 
 def _back_row(step: str):
-    return [InlineKeyboardButton(BACK_BTN, callback_data=f"back:{step}")]
+    return [InlineKeyboardButton(T('back_btn'), callback_data=f"back:{step}")]
 
 
 def _kb_back(step: str, extra_rows=()) -> InlineKeyboardMarkup:
@@ -606,18 +989,17 @@ def _photo_matches(rec: dict) -> list:
                   key=lambda a: a["id"])
 
 
-_STATUS_SHORT = {"pending": "⏳ قيد المراجعة", "accepted": "✅ مقبول", "rejected": "❌ مرفوض"}
+_STATUS_SHORT = _TextMap("status_short_", ("pending", "accepted", "rejected"))
 
 
 def _dup_entry(a: dict, rec: dict, verbose: bool) -> str:
     who = _esc((a.get("name") or "")[:40])
     acct = f" (@{_esc(a['tg_username'])})" if a.get("tg_username") else ""
-    when = "قبل كده" if a["id"] < rec["id"] else "بعد كده"
+    when = T('dup_before') if a["id"] < rec["id"] else T('dup_after')
     head = f'• #{a["id"]} — <a href="tg://user?id={a["user_id"]}">{who}</a>{acct}'
     if not verbose:
-        return f'{head} — {_STATUS_SHORT[a["status"]]} — اتبعتت {when}'
-    return (f'{head}\n   📱 {_esc(a.get("phone") or "-")}\n'
-            f'   {_STATUS_SHORT[a["status"]]} · {_fmt_time(a["created_at"])} · اتبعتت {when}')
+        return T('dup_line', head=head, status=_STATUS_SHORT[a["status"]], when=when)
+    return (T('dup_line_full', head=head, phone=_esc(a.get("phone") or "-"), status=_STATUS_SHORT[a["status"]], time=_fmt_time(a["created_at"]), when=when))
 
 
 def _dup_photo_warning(rec: dict, n: int = WARN_MAX_PEOPLE, pointer: bool = False) -> str:
@@ -630,16 +1012,16 @@ def _dup_photo_warning(rec: dict, n: int = WARN_MAX_PEOPLE, pointer: bool = Fals
     n = max(0, min(n, WARN_MAX_PEOPLE, len(matches)))
     lines = [_dup_entry(a, rec, False) for a in matches[:n]]
     if len(matches) > n:
-        lines.append(f"… و{len(matches) - n} كمان" + (" — التفاصيل في الرسالة اللي تحت 👇" if pointer else ""))
-    return "\n\n⚠️ <b>نفس صورة التحويل دي اتبعتت من شخص تاني:</b>\n" + "\n".join(lines)
+        lines.append((T('more_n_pointer', n=len(matches) - n) if pointer else T('more_n', n=len(matches) - n)) + ("" if pointer else ""))
+    return ("\n\n" + T('dup_title') + "\n") + "\n".join(lines)
 
 
 def _dup_detail_message(rec: dict) -> str:
     """The full list (up to WARN_MAX_PEOPLE people, with phone numbers) — a plain message has room for it."""
     matches = _photo_matches(rec)
     body = "\n\n".join(_dup_entry(a, rec, True) for a in matches[:WARN_MAX_PEOPLE])
-    extra = f"\n\n… و{len(matches) - WARN_MAX_PEOPLE} كمان" if len(matches) > WARN_MAX_PEOPLE else ""
-    return f"⚠️ <b>طلب #{rec['id']} — نفس صورة التحويل اتبعتت من {len(matches)} شخص:</b>\n\n{body}{extra}"
+    extra = ("\n\n" + T('more_n', n=len(matches) - WARN_MAX_PEOPLE)) if len(matches) > WARN_MAX_PEOPLE else ""
+    return (T('dup_detail_title', id=rec['id'], count=len(matches)) + f"\n\n{body}{extra}")
 
 
 class BookingError(Exception):
@@ -775,7 +1157,7 @@ async def backup_to_storage(context, force: bool = False, repair: bool = False) 
             _backup_pending = True
             _backup_fail_streak += 1
             if _backup_fail_streak >= BACKUP_ALERT_AFTER:
-                await alert_admins(context.bot, "backup_selfcheck", f"⚠️ النسخة الاحتياطية اتبنت بس فشلت في الفحص الذاتي ومترفعتش:\n{e}")
+                await alert_admins(context.bot, "backup_selfcheck", T('alert_backup_selfcheck', e=e))
             return False
         digest = hashlib.sha1(raw).hexdigest()
         if not repair and digest == _last_hash:
@@ -794,8 +1176,7 @@ async def backup_to_storage(context, force: bool = False, repair: bool = False) 
             _backup_fail_streak += 1
             if _backup_fail_streak >= BACKUP_ALERT_AFTER:
                 await alert_admins(context.bot, "backup_fail",
-                                   f"⚠️ النسخ الاحتياطي فشل {_backup_fail_streak} مرات ورا بعض:\n{e}\n"
-                                   "اتأكد إن البوت أدمن في جروب التخزين.")
+                                   T('alert_backup_fail', streak=_backup_fail_streak, e=e))
             return False
         _backup_fail_streak = 0
         _last_hash = digest
@@ -815,8 +1196,7 @@ async def backup_to_storage(context, force: bool = False, repair: bool = False) 
             log.error("BACKUP PIN FAILED (saved anyway, but a restart can't find it — make the bot an admin with "
                       "pin rights in the storage group): %s", e)
             await alert_admins(context.bot, "pin_fail",
-                               "⚠️ البوت رفع النسخة الاحتياطية بس معرفش يثبّتها في جروب التخزين.\n"
-                               "خلّيه أدمن وعنده صلاحية تثبيت الرسائل، وإلا الاستعادة بعد الريستارت مش هتلاقيها.")
+                               T('alert_pin_fail'))
         return True
 
 
@@ -1076,11 +1456,11 @@ async def _show(context: ContextTypes.DEFAULT_TYPE, chat_id: int, text: str, kb,
 def _welcome_payload():
     rows = []
     if _booking_open():
-        rows.append([InlineKeyboardButton(BOOK_BTN, callback_data="book")])
-        text = WELCOME_TEXT
+        rows.append([InlineKeyboardButton(T('book_btn'), callback_data="book")])
+        text = T('welcome_text', head=T('welcome_head'))
     else:
-        text = f"{WELCOME_HEAD}\n\n{CLOSED_TEXT}"
-    rows.append([InlineKeyboardButton(STATUS_BTN, callback_data="status")])
+        text = f"{T('welcome_head')}\n\n{T('closed_text')}"
+    rows.append([InlineKeyboardButton(T('status_btn'), callback_data="status")])
     return text, InlineKeyboardMarkup(rows)
 
 
@@ -1208,34 +1588,34 @@ def _prompt(step: str, data: dict, tg_username=None):
     """-> (text, keyboard) for a question step."""
     head = _progress(step)
     if step == "name":
-        return f"{head}\n\n{Q_NAME}", _kb_back(step)
+        return f"{head}\n\n{T('q_name')}", _kb_back(step)
     if step == "username":
         extra = []
         if tg_username and clean_username(tg_username):     # one tap instead of typing it
-            extra = [[InlineKeyboardButton(USE_USERNAME_BTN.format(u=tg_username), callback_data="useun")]]
-        return f"{head}\n\n{Q_USERNAME}", _kb_back(step, extra)
+            extra = [[InlineKeyboardButton(T('use_username_btn', u=tg_username), callback_data="useun")]]
+        return f"{head}\n\n{T('q_username')}", _kb_back(step, extra)
     if step == "phone":
-        return f"{head}\n\n{Q_PHONE}", _kb_back(step)
+        return f"{head}\n\n{T('q_phone')}", _kb_back(step)
     if step == "item":
-        return f"{head}\n\n{Q_ITEM}", _kb_choices(step, [_item_label(i) for i in ITEMS])
+        return f"{head}\n\n{T('q_item')}", _kb_choices(step, [_item_label(i) for i in ITEMS])
     if step == "size":
         item = data.get("item")
         labels = [("❌ " if item and _is_full(item, s) else f"{SIZE_EMOJI} ") + s for s in SIZES]   # ❌ = sold out
-        return f"{head}\n\n{Q_SIZE}\n\n{SIZE_NOTE}", _kb_choices(step, labels)
+        return f"{head}\n\n{T('q_size')}\n\n{T('size_note', size_guide_url=SIZE_GUIDE_URL)}", _kb_choices(step, labels)
     if step == "pack":
-        return f"{head}\n\n{Q_PACK}\n\n{PACKS_TEXT}", _kb_choices(step, [_pack_label(k) for k in PACK_ORDER], per_row=1)
+        return f"{head}\n\n{T('q_pack')}\n\n{T('packs_text')}", _kb_choices(step, [_pack_label(k) for k in PACK_ORDER], per_row=1)
     if step == "photo":
-        return f"{head}\n\n{Q_PHOTO}", _kb_back(step)
+        return f"{head}\n\n{T('q_photo')}", _kb_back(step)
     raise ValueError(step)
 
 
 def _confirm_kb() -> InlineKeyboardMarkup:
-    edit = lambda s: InlineKeyboardButton(f"✏️ {EDIT_LABELS[s]}", callback_data=f"edit:{s}")
+    edit = lambda s: InlineKeyboardButton(T('edit_btn_field', label=EDIT_LABELS[s]), callback_data=f"edit:{s}")
     return InlineKeyboardMarkup([
         [edit("name"), edit("username"), edit("phone")],
         [edit("item"), edit("size"), edit("pack")],
         [edit("photo")],
-        [InlineKeyboardButton(CONFIRM_BTN, callback_data="confirm")],
+        [InlineKeyboardButton(T('confirm_btn'), callback_data="confirm")],
         _back_row("confirm"),
     ])
 
@@ -1251,7 +1631,7 @@ async def _delete_messages(context: ContextTypes.DEFAULT_TYPE, chat_id: int, ids
 async def _warn(context: ContextTypes.DEFAULT_TYPE, msg, text: str) -> None:
     """Reply to a wrong/unwanted input. Both the input and this reply are remembered and deleted
     as soon as the student gives a valid answer (or moves on), so nothing is left over."""
-    sent = await msg.reply_text(text)
+    sent = await msg.reply_text(text, parse_mode=ParseMode.HTML)
     form = _form(context)
     if form is not None:
         form.setdefault("junk", []).extend([msg.message_id, sent.message_id])
@@ -1263,7 +1643,7 @@ async def ask(context: ContextTypes.DEFAULT_TYPE, chat_id: int, step: str, edit=
     form["step"] = step
     if step == "confirm":
         data = form["data"]
-        caption = _receipt(data, "راجع بياناتك قبل التأكيد")
+        caption = _receipt(data, T('confirm_title'))
         if edit is not None:        # the previous screen is replaced by the summary
             try:
                 await context.bot.delete_message(chat_id, edit.message_id)
@@ -1299,27 +1679,25 @@ def _status_payload(user_id: int):
     apps = sorted((a for a in DATA["applications"].values() if a["user_id"] == user_id),
                   key=lambda a: a["id"], reverse=True)[:5]
     if not apps:
-        return "مفيش طلبات متسجلة بإسمك لسه 🤷", []
+        return T('status_none'), []
     blocks = [
-        f"🧾 <b>طلب #{a['id']}</b> — {ITEM_EMOJI.get(a['item'], '🧥')} {_esc(a['item'])} / {_esc(a['size'])}"
-        f"{(' / ' + PACKS[a['pack']]['emoji'] + ' ' + PACKS[a['pack']]['short']) if a.get('pack') in PACKS else ''}\n"
-        f"{_status_line(a)}\n🕒 {_fmt_time(a['created_at'])}"
+        T('status_block', id=a['id'], item_emoji=ITEM_EMOJI.get(a['item'], '🧥'), item=_esc(a['item']), size=_esc(a['size']), pack=((' / ' + PACKS[a['pack']]['emoji'] + ' ' + PACKS[a['pack']]['short']) if a.get('pack') in PACKS else ''), status=_status_line(a), time=_fmt_time(a['created_at']))
         for a in apps
     ]
-    rows = [[InlineKeyboardButton(f"{RESEND_BTN} #{a['id']}", callback_data=f"rs:{a['id']}")]
+    rows = [[InlineKeyboardButton(f"{T('resend_btn')} #{a['id']}", callback_data=f"rs:{a['id']}")]
             for a in apps if a["status"] == "rejected" and a.get("can_resend")]
-    rows += [[InlineKeyboardButton(f"{EDIT_BTN} #{a['id']}", callback_data=f"ea:{a['id']}")]
+    rows += [[InlineKeyboardButton(f"{T('edit_btn')} #{a['id']}", callback_data=f"ea:{a['id']}")]
              for a in apps if a["status"] in EDITABLE_STATUSES]
-    return f"🔎 <b>حالة طلباتك</b>\n{LINE}\n" + "\n\n".join(blocks), rows
+    return (T('status_title') + "\n") + "\n\n".join(blocks), rows
 
 
 def _rejection_message(rec: dict):
     """-> (text, keyboard) the student sees when their application was rejected."""
-    text = f"❌ طلبك #{rec['id']} اترفض\nالسبب: {_esc(rec.get('reject_reason') or '-')}"
+    text = T('reject_msg', id=rec['id'], reason=_esc(rec.get('reject_reason') or '-'))
     if rec.get("can_resend"):
-        text += "\n\nمش لازم تعبّي البيانات من الأول — ابعت صورة جديدة بس 👇"
-        return text, InlineKeyboardMarkup([[InlineKeyboardButton(RESEND_BTN, callback_data=f"rs:{rec['id']}")]])
-    return text + "\nلو فاكر إن في غلط تواصل معانا.", None
+        text += ("\n\n" + T('reject_resend_hint'))
+        return text, InlineKeyboardMarkup([[InlineKeyboardButton(T('resend_btn'), callback_data=f"rs:{rec['id']}")]])
+    return text + ("\n" + T('reject_final_hint')), None
 
 
 # ── Student handlers ──────────────────────────────────────────────────────────
@@ -1369,12 +1747,12 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         sid = data[3:]
         rec = DATA["applications"].get(sid)
         if not (rec and rec["user_id"] == chat_id and rec["status"] == "rejected" and rec.get("can_resend")):
-            await q.answer("مش متاح دلوقتي", show_alert=True)
+            await q.answer(T('popup_unavailable'), show_alert=True)
             return
         await q.answer()
         context.user_data["form"] = _new_form("resend", app_id=rec["id"])
-        kb = InlineKeyboardMarkup([[InlineKeyboardButton(BACK_BTN, callback_data=f"rsback:{sid}")]])
-        context.user_data["form"]["prompt_id"] = await _show(context, chat_id, Q_RESEND, kb, q.message)
+        kb = InlineKeyboardMarkup([[InlineKeyboardButton(T('back_btn'), callback_data=f"rsback:{sid}")]])
+        context.user_data["form"]["prompt_id"] = await _show(context, chat_id, T('q_resend'), kb, q.message)
         return
     if data.startswith("rsback:"):
         rec = DATA["applications"].get(data[7:])
@@ -1390,7 +1768,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             return
         await q.answer()
         text, rows = _status_payload(chat_id)
-        kb = InlineKeyboardMarkup([*rows, [InlineKeyboardButton(BACK_BTN, callback_data="home")]])
+        kb = InlineKeyboardMarkup([*rows, [InlineKeyboardButton(T('back_btn'), callback_data="home")]])
         context.user_data["form"] = _new_form("status")
         context.user_data["form"]["prompt_id"] = await _show(context, chat_id, text, kb, q.message)
         return
@@ -1401,7 +1779,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         return
     if data == "book":
         if not _booking_open():
-            await q.answer("الحجز مقفول دلوقتي 🔒", show_alert=True)
+            await q.answer(T('popup_closed'), show_alert=True)
             return
         if form and form["step"] != "welcome":
             await q.answer()
@@ -1415,7 +1793,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     if data.startswith("ea:"):                                  # "request a correction": which answer?
         rec = DATA["applications"].get(data[3:])
         if not (rec and rec["user_id"] == chat_id and rec["status"] in EDITABLE_STATUSES):
-            await q.answer("التعديل مش متاح دلوقتي", show_alert=True)
+            await q.answer(T('edit_err_gone'), show_alert=True)
             return
         await q.answer()
         await _show_editpick(context, chat_id, rec, q.message)
@@ -1425,7 +1803,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         rec = DATA["applications"].get(parts[1]) if len(parts) == 3 else None
         field = parts[2] if len(parts) == 3 else ""
         if not (rec and rec["user_id"] == chat_id and rec["status"] in EDITABLE_STATUSES and field in QUESTION_STEPS):
-            await q.answer("التعديل مش متاح دلوقتي", show_alert=True)
+            await q.answer(T('edit_err_gone'), show_alert=True)
             return
         if len(rec.get("edits") or []) >= MAX_EDITS_PER_APP:
             await q.answer(_EDIT_ERRORS["limit"], show_alert=True)
@@ -1438,13 +1816,13 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     if data == "eback":                                         # from the field list back to the status screen
         await q.answer()
         text, rows = _status_payload(chat_id)
-        kb = InlineKeyboardMarkup([*rows, [InlineKeyboardButton(BACK_BTN, callback_data="home")]])
+        kb = InlineKeyboardMarkup([*rows, [InlineKeyboardButton(T('back_btn'), callback_data="home")]])
         context.user_data["form"] = _new_form("status")
         context.user_data["form"]["prompt_id"] = await _show(context, chat_id, text, kb, q.message)
         return
 
     if not form:
-        await q.answer("الجلسة انتهت، ابعت /start من جديد 🙏", show_alert=True)
+        await q.answer(T('popup_session'), show_alert=True)
         return
 
     if data.startswith("ev:"):                                  # a button answer (item / size / pack) for a correction
@@ -1452,7 +1830,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         options = {"item": ITEMS, "size": SIZES, "pack": PACK_ORDER}.get(field)
         idx = data[3:]
         if form["step"] != "editval" or options is None or not idx.isdigit() or int(idx) >= len(options):
-            await q.answer("السؤال ده قديم", show_alert=False)
+            await q.answer(T('popup_old_question'), show_alert=False)
             return
         await _finish_edit(context, chat_id, form, None, field, options[int(idx)], q=q)
         return
@@ -1460,7 +1838,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     if data.startswith("back:"):
         step = data.split(":", 1)[1]
         if form["step"] != step:
-            await q.answer("السؤال ده قديم", show_alert=False)
+            await q.answer(T('popup_old_question'), show_alert=False)
             return
         await q.answer()
         if form.pop("edit_mode", None):          # came from a ✏️ button: back means "back to the summary"
@@ -1475,11 +1853,11 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         _, step, idx = data.split(":")
         options = {"item": ITEMS, "size": SIZES, "pack": PACK_ORDER}.get(step)
         if form["step"] != step or options is None or not idx.isdigit() or int(idx) >= len(options):
-            await q.answer("السؤال ده قديم", show_alert=False)
+            await q.answer(T('popup_old_question'), show_alert=False)
             return
         choice = options[int(idx)]
         if step == "size" and _is_full(form["data"].get("item"), choice):
-            await q.answer("المقاس ده خلص ❌ اختار مقاس تاني", show_alert=True)
+            await q.answer(T('popup_size_full'), show_alert=True)
             return
         await q.answer()
         form["data"][step] = choice
@@ -1488,11 +1866,11 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
     if data == "useun":                          # one tap: use the person's own Telegram username
         if form["step"] != "username":
-            await q.answer("السؤال ده قديم", show_alert=False)
+            await q.answer(T('popup_old_question'), show_alert=False)
             return
         value = clean_username(q.from_user.username) if q.from_user.username else None
         if not value:
-            await q.answer("اليوزر ده مش مقبول، اكتبه بإيدك 🙏", show_alert=True)
+            await q.answer(T('popup_username_bad'), show_alert=True)
             return
         await q.answer()
         form["data"]["username"] = value
@@ -1502,7 +1880,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     if data.startswith("edit:"):                 # ✏️ fix ONE answer from the summary
         step = data.split(":", 1)[1]
         if form["step"] != "confirm" or step not in QUESTION_STEPS:
-            await q.answer("السؤال ده قديم", show_alert=False)
+            await q.answer(T('popup_old_question'), show_alert=False)
             return
         await q.answer()
         form["edit_mode"] = True
@@ -1522,32 +1900,32 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             rec = await create_application(q.from_user, form["data"])
         except BookingError as e:
             if e.code == "closed":
-                await q.answer("الحجز اتقفل 🔒 بياناتك محفوظة وهنبلغكم لما يفتح.", show_alert=True)
+                await q.answer(T('popup_closed_saved'), show_alert=True)
             elif e.code == "full":
-                await q.answer("المقاس ده خلص ❌ اختار مقاس تاني", show_alert=True)
+                await q.answer(T('popup_size_full'), show_alert=True)
                 form["edit_mode"] = True
                 await ask(context, chat_id, "size", q.message)
             elif e.code == "dup_phone":
-                await q.answer(f"الرقم ده عليه طلب مسجل بالفعل (#{e.info}) 🙏 لو محتاج تعدّل كلّم الإدارة.", show_alert=True)
+                await q.answer(T('popup_dup_phone', id=e.info), show_alert=True)
             else:   # dup_photo
-                await q.answer("الصورة دي اتبعتت قبل كده 🙏 ابعت صورة التحويل الخاصة بيك.", show_alert=True)
+                await q.answer(T('popup_dup_photo'), show_alert=True)
                 form["edit_mode"] = True
                 await ask(context, chat_id, "photo", q.message)
             return
         except Exception:
             log.exception("Couldn't save the application")
-            await q.answer("حصلت مشكلة وإحنا بنسجل بياناتك، جرب تاني كمان شوية 🙏", show_alert=True)
+            await q.answer(T('popup_save_error'), show_alert=True)
             return
         await q.answer()
         context.user_data.pop("form", None)
         rec["user_msg_id"] = q.message.message_id
         # The confirm button flows into the result: the same message's caption becomes the receipt, no new message.
-        caption = _receipt(rec, f"طلب الحجز #{rec['id']}", f"{_status_line(rec)}\n\n{SUBMITTED_TEXT}")
+        caption = _receipt(rec, T('receipt_title', id=rec['id']), f"{_status_line(rec)}\n\n{T('submitted_text')}")
         try:
             await context.bot.edit_message_caption(chat_id=chat_id, message_id=q.message.message_id,
                                                    caption=caption, parse_mode=ParseMode.HTML, reply_markup=None)
         except Exception:
-            await context.bot.send_message(chat_id, SUBMITTED_TEXT)
+            await context.bot.send_message(chat_id, T('submitted_text'), parse_mode=ParseMode.HTML)
         await notify_admins(context, rec)
         return
 
@@ -1557,6 +1935,8 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 @serialized
 async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     msg = update.message
+    if _is_admin(update.effective_user) and await _text_edit_input(update, context):   # an admin is typing new wording
+        return
     chat_id = update.effective_chat.id
     form = _form(context)
     if not form or form["step"] in ("welcome", "done", "status"):
@@ -1566,7 +1946,7 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     step, text = form["step"], msg.text or ""
 
     if step == "editpick":
-        await _warn(context, msg, "اختار من الأزرار اللي تحت 👇")
+        await _warn(context, msg, T('warn_use_buttons'))
         return
     if step == "editval":
         await _handle_edit_text(context, chat_id, form, msg, text)
@@ -1575,34 +1955,34 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if step == "name":
         value = clean_name(text)
         if not value:
-            await _warn(context, msg, "ابعت اسمك الكامل (على الأقل اسمك واسم أبوك) 🙏")
+            await _warn(context, msg, T('warn_name'))
             return
         form["data"]["name"] = value
     elif step == "username":
         value = clean_username(text)
         if not value:
             await _warn(context, msg,
-                "اليوزر مش مظبوط 🙏\nلازم يبقى حروف إنجليزي وأرقام و _ (من 5 لـ 32 حرف). ابعته تاني."
+                T('warn_username')
             )
             return
         form["data"]["username"] = value
     elif step == "phone":
         value = clean_phone(text)
         if not value:
-            await _warn(context, msg, "الرقم مش مظبوط 🙏 ابعته تاني (أرقام بس).")
+            await _warn(context, msg, T('warn_phone'))
             return
         if BLOCK_DUPLICATE_PHONE and (dup := _find_dup_phone(value)):
-            await _warn(context, msg, f"الرقم ده عليه طلب مسجل بالفعل (#{dup['id']}) 🙏\nلو محتاج تعدّل أو تحجز حاجة تانية كلّم الإدارة.")
+            await _warn(context, msg, T('warn_dup_phone', id=dup['id']))
             return
         form["data"]["phone"] = value
     elif step in ("item", "size", "pack"):
-        await _warn(context, msg, "اختار من الأزرار اللي تحت 👇")
+        await _warn(context, msg, T('warn_use_buttons'))
         return
     elif step in ("photo", "resend"):
-        await _warn(context, msg, "الصورة بس هي المقبولة هنا 🙏 ابعت صورة/سكرين شوت التحويل.")
+        await _warn(context, msg, T('warn_photo_only'))
         return
     else:  # confirm
-        await _warn(context, msg, "اضغط على أحد الأزرار اللي فوق 👆")
+        await _warn(context, msg, T('warn_press_above'))
         return
 
     await go_next(context, chat_id, entry_msg=msg)
@@ -1626,10 +2006,10 @@ async def _handle_resend_photo(context, chat_id: int, form: dict, msg, kind: str
         rec = DATA["applications"].get(sid)
         if not (rec and rec["user_id"] == chat_id and rec["status"] == "rejected" and rec.get("can_resend")):
             context.user_data.pop("form", None)
-            await msg.reply_text("الطلب ده مش محتاج صورة جديدة دلوقتي.")
+            await msg.reply_text(T('resend_not_needed'), parse_mode=ParseMode.HTML)
             return
         if BLOCK_DUPLICATE_PHOTO and _find_dup_photo(uid):
-            await _warn(context, msg, "الصورة دي اتبعتت قبل كده 🙏 ابعت صورة التحويل الجديدة الخاصة بيك.")
+            await _warn(context, msg, T('warn_dup_photo_resend'))
             return
         rec["history"].append({"status": "rejected", "reason": rec.get("reject_reason"),
                                "by": rec.get("decided_by"), "at": rec.get("decided_at")})
@@ -1645,11 +2025,11 @@ async def _handle_resend_photo(context, chat_id: int, form: dict, msg, kind: str
     if DELETE_USER_ENTRIES:
         await _delete_messages(context, chat_id, [msg.message_id])
     context.user_data.pop("form", None)
-    done = f"✅ وصلتنا الصورة الجديدة لطلب #{rec['id']}\nهنراجعها ونبلغك ❤️‍🔥"
+    done = T('resend_done', id=rec['id'])
     if prompt_id:
         await _edit_text_by_id(context, chat_id, prompt_id, done)
     else:
-        await context.bot.send_message(chat_id, done)
+        await context.bot.send_message(chat_id, done, parse_mode=ParseMode.HTML)
     await _refresh_user_card(context, rec)
     await notify_admins(context, rec, resubmitted=True)
 
@@ -1665,7 +2045,7 @@ async def on_image(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await send_welcome(context, chat_id)
         return
     if form["step"] not in ("photo", "resend") and not (form["step"] == "editval" and form.get("field") == "photo"):
-        await _warn(context, msg, "الصورة مش مطلوبة دلوقتي، جاوب على السؤال اللي فوق 🙏")
+        await _warn(context, msg, T('warn_image_not_needed'))
         return
 
     if msg.photo:
@@ -1679,7 +2059,7 @@ async def on_image(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await _handle_resend_photo(context, chat_id, form, msg, kind, fid, uid)
         return
     if BLOCK_DUPLICATE_PHOTO and (dup := _find_dup_photo(uid)):
-        await _warn(context, msg, "الصورة دي اتبعتت قبل كده في طلب تاني 🙏\nابعت صورة التحويل الخاصة بيك.")
+        await _warn(context, msg, T('warn_dup_photo'))
         return
     form["data"].update(photo_kind=kind, photo_id=fid, photo_uid=uid)
     await go_next(context, chat_id, entry_msg=msg)
@@ -1693,9 +2073,9 @@ async def on_other(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not form or form["step"] in ("welcome", "done", "status"):
         await send_welcome(context, chat_id)
     elif form["step"] in ("photo", "resend") or (form["step"] == "editval" and form.get("field") == "photo"):
-        await _warn(context, update.message, "الصورة بس هي المقبولة هنا 🙏 ابعت صورة/سكرين شوت التحويل.")
+        await _warn(context, update.message, T('warn_photo_only'))
     else:
-        await _warn(context, update.message, "جاوب على السؤال اللي فوق 🙏")
+        await _warn(context, update.message, T('warn_answer_above'))
 
 
 # ── Admin side ────────────────────────────────────────────────────────────────
@@ -1713,10 +2093,8 @@ def _admin_caption_ex(rec: dict, title: str, footer: str = "", warn: bool = True
     photo caption may not exceed 1024 characters — the caller then sends _dup_detail_message as a reply."""
     acct = f" (@{_esc(rec['tg_username'])})" if rec.get("tg_username") else ""
     base = (
-        f"{title} #{rec['id']}\n{LINE}\n{_fields_html(rec)}\n{LINE}\n"
-        f'🆔 <a href="tg://user?id={rec["user_id"]}">{_esc(rec.get("tg_full_name") or rec["user_id"])}</a>{acct}\n'
-        f"🕒 {_fmt_time(rec['created_at'])}"
-        + (f"\n✏️ اتعدل {len(rec['edits'])} مرة" if warn and rec.get("edits") else "")
+        T('admin_card', title=title, id=rec['id'], fields=_fields_html(rec), user_id=rec["user_id"], full_name=_esc(rec.get("tg_full_name") or rec["user_id"]), acct=acct, time=_fmt_time(rec['created_at']))
+        + (("\n" + T('admin_card_edited', n=len(rec['edits']))) if warn and rec.get("edits") else "")
     )
     total = len(_photo_matches(rec)) if (warn and WARN_DUPLICATE_PHOTO) else 0
     n = min(total, WARN_MAX_PEOPLE)
@@ -1744,20 +2122,20 @@ def _decision_footer(rec: dict) -> str:
         return ""
     who = _esc((rec.get("decided_by") or {}).get("name", "?"))
     if rec["status"] == "accepted":
-        return f"\n\n✅ تم القبول بواسطة {who} — {_fmt_time(rec['decided_at'])}"
-    return f"\n\n❌ تم الرفض بواسطة {who} — {_fmt_time(rec['decided_at'])}\nالسبب: {_esc(rec.get('reject_reason') or '-')}"
+        return ("\n\n" + T('decision_accepted', who=who, time=_fmt_time(rec['decided_at'])))
+    return ("\n\n" + T('decision_rejected', who=who, time=_fmt_time(rec['decided_at']), reason=_esc(rec.get('reject_reason') or '-')))
 
 
 def _review_kb(rec: dict) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([[
-        InlineKeyboardButton(ACCEPT_BTN, callback_data=f"adm:acc:{rec['id']}"),
-        InlineKeyboardButton(REJECT_BTN, callback_data=f"adm:rej:{rec['id']}"),
+        InlineKeyboardButton(T('accept_btn'), callback_data=f"adm:acc:{rec['id']}"),
+        InlineKeyboardButton(T('reject_btn'), callback_data=f"adm:rej:{rec['id']}"),
     ]])
 
 
 def _reasons_kb(rec: dict) -> InlineKeyboardMarkup:
     rows = [[InlineKeyboardButton(btn, callback_data=f"adm:rsn:{rec['id']}:{key}")] for key, (btn, _t, _c) in REJECT_REASONS.items()]
-    rows.append([InlineKeyboardButton(BACK_BTN, callback_data=f"adm:back:{rec['id']}")])
+    rows.append([InlineKeyboardButton(T('back_btn'), callback_data=f"adm:back:{rec['id']}")])
     return InlineKeyboardMarkup(rows)
 
 
@@ -1772,7 +2150,7 @@ async def notify_admins(context, rec: dict, resubmitted: bool = False, only=None
     if not ADMIN_IDS:
         log.warning("ADMIN_IDS is empty — application #%s is saved as pending but nobody was notified.", rec["id"])
         return
-    title = "🔁 <b>صورة جديدة لطلب</b>" if resubmitted else "📥 <b>طلب حجز جديد</b>"
+    title = T('title_resubmitted') if resubmitted else T('title_new')
     if resubmitted and only is None:
         rec["admin_msgs"] = {}
     for admin_id in (sorted(ADMIN_IDS) if only is None else sorted(only)):
@@ -1792,7 +2170,7 @@ async def notify_admins(context, rec: dict, resubmitted: bool = False, only=None
 
 
 async def _post_to_group(context, rec: dict):
-    return await _send_card(context.bot, GROUP_ID, rec, _admin_caption(rec, "✅ <b>حجز مقبول</b>", warn=False), None)
+    return await _send_card(context.bot, GROUP_ID, rec, _admin_caption(rec, T('title_accepted_post'), warn=False), None)
 
 
 def _input_media(rec: dict, caption: str):
@@ -1817,7 +2195,7 @@ async def _edit_card(bot, chat_id, message_id, rec: dict, caption: str, markup, 
 
 
 async def _refresh_admin_cards(context, rec: dict, keep_buttons: bool = False, new_media: bool = False) -> None:
-    caption = _admin_caption(rec, "📥 <b>طلب حجز</b>", _decision_footer(rec))
+    caption = _admin_caption(rec, T('title_admin_card'), _decision_footer(rec))
     markup = _review_kb(rec) if (keep_buttons and rec["status"] == "pending") else None
     for admin_id, msg_id in (rec.get("admin_msgs") or {}).items():
         await _edit_card(context.bot, int(admin_id), msg_id, rec, caption, markup, new_media)
@@ -1827,7 +2205,7 @@ async def _refresh_user_card(context, rec: dict, new_media: bool = False) -> Non
     """The student's own receipt message follows the application: ⏳ -> ✅ / ❌ (edited in place)."""
     if not rec.get("user_msg_id"):
         return
-    caption = _receipt(rec, f"طلب الحجز #{rec['id']}", _status_line(rec))
+    caption = _receipt(rec, T('receipt_title', id=rec['id']), _status_line(rec))
     await _edit_card(context.bot, rec["user_id"], rec["user_msg_id"], rec, caption, None, new_media)
 
 
@@ -1835,7 +2213,7 @@ async def _refresh_group_post(context, rec: dict, new_media: bool = False) -> No
     """An accepted application that was corrected afterwards: the post in the results group follows it."""
     if rec["status"] != "accepted" or not rec.get("group_msg_id"):
         return
-    caption = _admin_caption(rec, "✅ <b>حجز مقبول</b>", warn=False)
+    caption = _admin_caption(rec, T('title_accepted_post'), warn=False)
     await _edit_card(context.bot, GROUP_ID, rec["group_msg_id"], rec, caption, None, new_media)
 
 
@@ -1844,18 +2222,18 @@ async def on_admin_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     q = update.callback_query
     admin = q.from_user
     if not _is_admin(admin):
-        await q.answer("مش مسموحلك تعمل كده", show_alert=True)
+        await q.answer(T('popup_denied'), show_alert=True)
         return
     parts = (q.data or "").split(":")
     action = parts[1] if len(parts) > 1 else ""
     sid = parts[2] if len(parts) > 2 else ""
     rec = DATA["applications"].get(sid)
     if rec is None:
-        await q.answer("الطلب ده مش موجود", show_alert=True)
+        await q.answer(T('popup_no_request'), show_alert=True)
         return
 
     async def already_decided():
-        await q.answer(f"الطلب ده اتقرر فيه بالفعل ({'مقبول' if rec['status'] == 'accepted' else 'مرفوض'})", show_alert=True)
+        await q.answer(T('popup_decided', status=(T('word_accepted') if rec['status'] == 'accepted' else T('word_rejected'))), show_alert=True)
         await _refresh_admin_cards(context, rec)
 
     if action in ("rej", "back"):                     # only swaps the buttons on this admin's card
@@ -1882,7 +2260,7 @@ async def on_admin_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) 
                 posted = await _post_to_group(context, rec)   # only an ACCEPTED application reaches the first group
             except Exception:
                 log.exception("Couldn't post accepted application #%s to the results group", sid)
-                await q.answer("معرفتش أبعت للجروب — اتأكد إن البوت فيه وجرب تاني", show_alert=True)
+                await q.answer(T('popup_group_fail'), show_alert=True)
                 return   # still pending: nothing was decided
             rec.update(group_msg_id=posted.message_id, status="accepted", reject_key=None, reject_reason=None, can_resend=False)
         else:
@@ -1899,12 +2277,12 @@ async def on_admin_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) 
             await commit()
         except Exception:
             log.exception("Couldn't save the decision on #%s", sid)
-    await q.answer("تم ✅")
+    await q.answer(T('popup_done'))
     await _refresh_admin_cards(context, rec)
     await _refresh_user_card(context, rec)
     try:
         if rec["status"] == "accepted":
-            await context.bot.send_message(rec["user_id"], ACCEPTED_TEXT)
+            await context.bot.send_message(rec["user_id"], T('accepted_text'), parse_mode=ParseMode.HTML)
         else:
             text, kb = _rejection_message(rec)
             await context.bot.send_message(rec["user_id"], text, parse_mode=ParseMode.HTML, reply_markup=kb)
@@ -1935,12 +2313,12 @@ def developer_only(fn):
 async def cmd_pending(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     pending = sorted((r for r in DATA["applications"].values() if r["status"] == "pending"), key=lambda r: r["id"])
     if not pending:
-        await update.message.reply_text("مفيش طلبات معلقة ✅")
+        await update.message.reply_text(T('pending_none'))
         return
     admin_id = update.effective_user.id
     for rec in pending[:20]:
         try:
-            text, truncated = _admin_caption_ex(rec, "📥 <b>طلب حجز معلق</b>", pointer=True)
+            text, truncated = _admin_caption_ex(rec, T('title_pending'), pointer=True)
             sent = await _send_card(context.bot, admin_id, rec, text, _review_kb(rec))
             rec["admin_msgs"][str(admin_id)] = sent.message_id
             if truncated:
@@ -1948,7 +2326,7 @@ async def cmd_pending(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         except Exception as e:
             log.error("Couldn't re-send #%s: %s", rec["id"], e)
     if len(pending) > 20:
-        await update.message.reply_text(f"فيه {len(pending) - 20} طلب كمان — خلّص دول وابعت /pending تاني.")
+        await update.message.reply_text(T('pending_more', n=len(pending) - 20))
     await commit()
 
 
@@ -1963,11 +2341,7 @@ def _counts() -> dict:
 async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     c = _counts()
     await update.message.reply_text(
-        f"👥 المستخدمين: {len(DATA['users'])}\n"
-        f"📋 الطلبات: {len(DATA['applications'])} — معلق {c['pending']} · مقبول {c['accepted']} · مرفوض {c['rejected']}\n"
-        f"✍️ استمارات لسه بتتملي: {len(DATA['drafts'])}\n"
-        f"🗄 آخر نسخة احتياطية: {_fmt_time(_last_backup_ok_iso) if _last_backup_ok_iso else 'لسه'}"
-        f"{'' if RESTORE_OK else chr(10) + '⚠️ النسخ الاحتياطي واقف — الاستعادة فشلت (/restore)'}"
+        T('stats', users=len(DATA['users']), apps=len(DATA['applications']), pending=c['pending'], accepted=c['accepted'], rejected=c['rejected'], drafts=len(DATA['drafts']), last_backup=(_fmt_time(_last_backup_ok_iso) if _last_backup_ok_iso else T('word_not_yet'))) + ('' if RESTORE_OK else '\n' + T('stats_paused'))
     )
 
 
@@ -1975,10 +2349,10 @@ async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 async def cmd_summary(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     c = _counts()
     lines = [
-        "📊 <b>ملخص الطلبات</b>", LINE,
-        f"👥 المستخدمين: {len(DATA['users'])}",
-        f"📋 الطلبات: {len(DATA['applications'])} — ⏳ {c['pending']} · ✅ {c['accepted']} · ❌ {c['rejected']}",
-        f"🚪 الحجز: {'مفتوح 🔓' if _booking_open() else 'مقفول 🔒'}",
+        T('summary_title'), LINE,
+        T('summary_users', n=len(DATA['users'])),
+        T('summary_apps', total=len(DATA['applications']), pending=c['pending'], accepted=c['accepted'], rejected=c['rejected']),
+        T('summary_booking', state=(T('word_open') if _booking_open() else T('word_closed'))),
     ]
     for item in ITEMS:
         total = 0
@@ -1988,21 +2362,23 @@ async def cmd_summary(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             pen = sum(1 for a in DATA["applications"].values() if a["status"] == "pending" and a["item"] == item and a["size"] == size)
             lim = _limit_for(item, size)
             total += acc + pen
-            rows.append(f"   {size}: {acc + pen}{f'/{lim}' if lim is not None else ''}  (✅ {acc} · ⏳ {pen})")
-        lines += ["", f"{ITEM_EMOJI[item]} <b>{item}</b> — {total}", *rows]
+            rows.append(("   " + T('summary_size_row', size=size, count=acc + pen, limit=(f'/{lim}' if lim is not None else ''), acc=acc, pen=pen)))
+        lines += ["", T('summary_item', emoji=ITEM_EMOJI[item], item=item, total=total), *rows]
     live = [a for a in DATA["applications"].values() if a["status"] in ("pending", "accepted")]
     pack_rows, money = [], 0
     for key in PACK_ORDER:
         cnt = sum(1 for a in live if a.get("pack") == key)
         money += cnt * PACKS[key]["price"]
-        pack_rows.append(f"   {PACKS[key]['emoji']} {PACKS[key]['short']}: {cnt}  ({cnt * PACKS[key]['price']}ج)")
-    lines += ["", "🎁 <b>الباكات</b> (معلق + مقبول)", *pack_rows, f"   💰 إجمالي الباكات: {money}ج"]
+        pack_rows.append(("   " + T('summary_pack_row', emoji=PACKS[key]['emoji'], short=PACKS[key]['short'], count=cnt, money=cnt * PACKS[key]['price'])))
+    lines += ["", T('summary_packs_title'), *pack_rows, ("   " + T('summary_money', money=money))]
     await update.message.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
 
 
-_STATUS_AR = {"pending": "قيد المراجعة", "accepted": "مقبول", "rejected": "مرفوض"}
-_CSV_HEAD = ["رقم الطلب", "الحالة", "تاريخ الطلب", "الاسم", "اليوزر", "رقم التليفون", "الطلب", "المقاس", "الباك", "سعر الباك",
-             "ID التليجرام", "يوزر الحساب", "اتقرر بواسطة", "تاريخ القرار", "سبب الرفض", "مرات إعادة الإرسال"]
+_STATUS_AR = _TextMap("csv_status_", ("pending", "accepted", "rejected"))
+
+
+def _csv_head() -> list:
+    return [T(f"csv_h{i}") for i in range(16)]
 
 
 def _csv_safe(value) -> str:
@@ -2014,7 +2390,7 @@ def _csv_safe(value) -> str:
 def _build_csv(statuses) -> bytes:
     sio = StringIO()
     w = csv.writer(sio)
-    w.writerow(_CSV_HEAD)
+    w.writerow(_csv_head())
     for a in sorted(DATA["applications"].values(), key=lambda r: r["id"]):
         if a["status"] not in statuses:
             continue
@@ -2035,26 +2411,172 @@ async def cmd_export(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     arg = (context.args[0].lower() if context.args else "all")
     pick = {"all": APP_STATUSES, "pending": ("pending",), "accepted": ("accepted",), "rejected": ("rejected",)}
     if arg not in pick:
-        await update.message.reply_text("استخدم: /export  أو  /export accepted  أو  pending  أو  rejected")
+        await update.message.reply_text(T('export_usage'))
         return
     raw = _build_csv(pick[arg])
     n = sum(1 for a in DATA["applications"].values() if a["status"] in pick[arg])
     fname = f"semi_senior_{arg}_{datetime.now(TZ).strftime('%Y%m%d_%H%M')}.csv"
-    await update.message.reply_document(InputFile(BytesIO(raw), filename=fname), caption=f"📄 {n} طلب")
+    await update.message.reply_document(InputFile(BytesIO(raw), filename=fname), caption=T('export_caption', n=n))
+
+
+_XL_FONT = "Arial"
+
+
+def _build_xlsx():
+    """-> (bytes, n): a styled workbook of the ACCEPTED applications. Sheet 1: one row per student (who they are and
+    what they need: item, size, pack). Sheet 2: totals per item/size and per pack, computed with live formulas."""
+    from openpyxl import Workbook
+    from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+    from openpyxl.utils import get_column_letter
+
+    apps = sorted((a for a in list(DATA["applications"].values()) if a["status"] == "accepted"), key=lambda a: a["id"])
+    if not apps:
+        return None, 0
+
+    def sheet_name(key: str) -> str:
+        return (re.sub(r"[\[\]:*?/\\]", " ", T(key)).strip() or "Sheet")[:31]
+
+    n1, n2 = sheet_name("excel_sheet_list"), sheet_name("excel_sheet_summary")
+    if n1 == n2:
+        n2 = n2[:28] + " 2"
+    ref = "'" + n1.replace("'", "''") + "'!"
+
+    navy, band, grid = "1F3A5F", "EEF3F8", "C9D3DF"
+    side = Side(style="thin", color=grid)
+    border = Border(left=side, right=side, top=side, bottom=side)
+    head_font = Font(name=_XL_FONT, bold=True, color="FFFFFF", size=11)
+    head_fill = navy
+    body_font = Font(name=_XL_FONT, size=11)
+    bold_font = Font(name=_XL_FONT, size=11, bold=True)
+    center = Alignment(horizontal="center", vertical="center", wrap_text=True)
+
+    def put(ws, row, col, value, font=body_font, fill=None, fmt=None):
+        c = ws.cell(row=row, column=col, value=value)
+        c.font, c.alignment, c.border = font, center, border
+        if fill:
+            c.fill = PatternFill("solid", fgColor=fill)
+        if fmt:
+            c.number_format = fmt
+        return c
+
+    def text(ws, row, col, value, **kw):          # student-typed text: never let a leading "=" become a formula
+        c = put(ws, row, col, str(value) if value is not None else "", **kw)
+        c.data_type = "s"
+        return c
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = n1
+    ws.sheet_view.rightToLeft = True
+    heads = [T(f"csv_h{i}") for i in (0, 3, 4, 5, 6, 7, 8, 9, 13, 12, 10, 11)]
+    for col, h in enumerate(heads, 1):
+        text(ws, 1, col, h, font=head_font, fill=head_fill)
+    ws.row_dimensions[1].height = 26
+    for r, a in enumerate(apps, 2):
+        fill = band if r % 2 == 1 else None
+        pack = PACKS.get(a.get("pack"), {})
+        by = (a.get("decided_by") or {}).get("name") or ""
+        vals = [a["id"], a.get("name"), "@" + a["username"] if a.get("username") else "", a.get("phone"), a["item"],
+                a["size"], pack.get("name", ""), pack.get("price"),
+                _fmt_time(a["decided_at"]) if a.get("decided_at") else "", by, a["user_id"],
+                "@" + a["tg_username"] if a.get("tg_username") else ""]
+        for col, v in enumerate(vals, 1):
+            if col in (1, 8, 11) and v not in (None, ""):
+                put(ws, r, col, v, fill=fill, fmt="0" if col != 8 else "#,##0")
+            else:
+                text(ws, r, col, v, fill=fill)
+    last = len(apps) + 1
+    for col in range(1, len(heads) + 1):
+        width = max(len(str(ws.cell(row=r, column=col).value or "")) for r in range(1, last + 1))
+        ws.column_dimensions[get_column_letter(col)].width = min(max(width + 4, 9), 42)
+    ws.freeze_panes = "A2"
+    ws.auto_filter.ref = f"A1:{get_column_letter(len(heads))}{last}"
+    ws.sheet_properties.tabColor = navy
+
+    sm = wb.create_sheet(n2)
+    sm.sheet_view.rightToLeft = True
+    sm.sheet_properties.tabColor = "2E8B57"
+    sm.merge_cells("A1:F1")
+    text(sm, 1, 1, T("excel_title"), font=Font(name=_XL_FONT, bold=True, size=14, color="FFFFFF"), fill=navy)
+    sm.row_dimensions[1].height = 30
+    text(sm, 3, 1, T("excel_total_apps"), font=bold_font, fill=band)
+    put(sm, 3, 2, f"=COUNTA({ref}$A$2:$A${last})", font=bold_font)
+    text(sm, 4, 1, T("excel_total_money"), font=bold_font, fill=band)
+    put(sm, 4, 2, f"=SUM({ref}$H$2:$H${last})", font=bold_font, fmt="#,##0")
+
+    r0 = 6
+    sm.merge_cells(start_row=r0, start_column=1, end_row=r0, end_column=len(SIZES) + 2)
+    text(sm, r0, 1, T("excel_sizes_title"), font=bold_font, fill=band)
+    hr = r0 + 1
+    text(sm, hr, 1, T("csv_h6"), font=head_font, fill=head_fill)
+    for j, size in enumerate(SIZES, 2):
+        text(sm, hr, j, size, font=head_font, fill=head_fill)
+    tc = len(SIZES) + 2
+    text(sm, hr, tc, T("excel_total"), font=head_font, fill=head_fill)
+    for i, item in enumerate(ITEMS, hr + 1):
+        text(sm, i, 1, item, font=bold_font)
+        for j in range(2, len(SIZES) + 2):
+            cl = get_column_letter(j)
+            put(sm, i, j, f"=COUNTIFS({ref}$E$2:$E${last},$A{i},{ref}$F$2:$F${last},{cl}${hr})")
+        put(sm, i, tc, f"=SUM(B{i}:{get_column_letter(tc - 1)}{i})", font=bold_font, fill=band)
+    tr = hr + len(ITEMS) + 1
+    text(sm, tr, 1, T("excel_total"), font=bold_font, fill=band)
+    for j in range(2, tc + 1):
+        cl = get_column_letter(j)
+        put(sm, tr, j, f"=SUM({cl}{hr + 1}:{cl}{tr - 1})", font=bold_font, fill=band)
+
+    p0 = tr + 2
+    sm.merge_cells(start_row=p0, start_column=1, end_row=p0, end_column=4)
+    text(sm, p0, 1, T("excel_packs_title"), font=bold_font, fill=band)
+    ph = p0 + 1
+    for j, h in enumerate((T("csv_h8"), T("excel_count"), T("excel_price"), T("excel_total")), 1):
+        text(sm, ph, j, h, font=head_font, fill=head_fill)
+    for i, key in enumerate(PACK_ORDER, ph + 1):
+        text(sm, i, 1, PACKS[key]["name"], font=bold_font)
+        put(sm, i, 2, f"=COUNTIF({ref}$G$2:$G${last},$A{i})")
+        put(sm, i, 3, PACKS[key]["price"], fmt="#,##0")
+        put(sm, i, 4, f"=B{i}*C{i}", fmt="#,##0")
+    pt = ph + len(PACK_ORDER) + 1
+    text(sm, pt, 1, T("excel_total"), font=bold_font, fill=band)
+    put(sm, pt, 2, f"=SUM(B{ph + 1}:B{pt - 1})", font=bold_font, fill=band)
+    put(sm, pt, 3, None, fill=band)
+    put(sm, pt, 4, f"=SUM(D{ph + 1}:D{pt - 1})", font=bold_font, fill=band, fmt="#,##0")
+    sm.column_dimensions["A"].width = 30
+    for col in "BCDEF":
+        sm.column_dimensions[col].width = 14
+
+    wb.calculation.fullCalcOnLoad = True          # Excel / Sheets / LibreOffice compute the formulas when the file opens
+    bio = BytesIO()
+    wb.save(bio)
+    return bio.getvalue(), len(apps)
+
+
+@admin_only
+async def cmd_excel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    try:
+        raw, n = await asyncio.to_thread(_build_xlsx)
+    except ImportError:
+        await update.message.reply_text(T("excel_no_lib"))
+        return
+    if not n:
+        await update.message.reply_text(T("excel_none"))
+        return
+    fname = f"semi_senior_accepted_{datetime.now(TZ).strftime('%Y%m%d_%H%M')}.xlsx"
+    await update.message.reply_document(InputFile(BytesIO(raw), filename=fname), caption=T("excel_caption", n=n))
 
 
 @admin_only
 async def cmd_close(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     _set_setting("open", False)
     await commit()
-    await update.message.reply_text("🔒 الحجز اتقفل. اللي في نص الاستمارة بياناته محفوظة وهيكمل لما يفتح.")
+    await update.message.reply_text(T('closed_msg'))
 
 
 @admin_only
 async def cmd_open(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     _set_setting("open", True)
     await commit()
-    await update.message.reply_text("🔓 الحجز اتفتح.")
+    await update.message.reply_text(T('opened_msg'))
 
 
 _ITEM_ALIASES = {"hoodie": "هودي", "baseball": "بيسبول", "jacket": "بيسبول"}
@@ -2063,11 +2585,11 @@ _ITEM_ALIASES = {"hoodie": "هودي", "baseball": "بيسبول", "jacket": "ب
 def _limits_text() -> str:
     lim = DATA["settings"].get("limits") or {}
     if not lim:
-        return "مفيش حدود متظبطة."
+        return T('limits_none')
     rows = []
     for key in sorted(lim):
         item, size = key.split("|")
-        rows.append(f"{ITEM_EMOJI.get(item, '')} {item} {size}: {_taken(item, size)}/{lim[key]}")
+        rows.append(T('limits_row', emoji=ITEM_EMOJI.get(item, ''), item=item, size=size, taken=_taken(item, size), limit=lim[key]))
     return "\n".join(rows)
 
 
@@ -2076,26 +2598,25 @@ async def cmd_limit(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     args = context.args or []
     if not args:
         await update.message.reply_text(
-            f"📦 الحدود الحالية (محجوز/الحد):\n{_limits_text()}\n\n"
-            "لتحديد حد: /limit هودي L 30\nلإلغاء الحد: /limit هودي L off")
+            T('limit_help', limits=_limits_text()))
         return
     if len(args) != 3:
-        await update.message.reply_text("الصيغة: /limit هودي L 30   أو   /limit هودي L off")
+        await update.message.reply_text(T('limit_syntax'))
         return
     item = _ITEM_ALIASES.get(args[0].lower(), args[0])
     size = args[1].upper()
     if item not in ITEMS or size not in SIZES:
-        await update.message.reply_text(f"الطلب لازم يكون {' أو '.join(ITEMS)} والمقاس {' / '.join(SIZES)}.")
+        await update.message.reply_text(T('limit_bad_item', items=' أو '.join(ITEMS), sizes=' / '.join(SIZES)))
         return
     limits = dict(DATA["settings"].get("limits") or {})
     if args[2].lower() in ("off", "none", "0x", "-"):
         limits.pop(f"{item}|{size}", None)
-        msg = f"✅ اتلغى حد {item} {size}."
+        msg = T('limit_removed', item=item, size=size)
     elif args[2].isdigit():
         limits[f"{item}|{size}"] = int(args[2])
-        msg = f"✅ حد {item} {size} = {int(args[2])} (محجوز دلوقتي {_taken(item, size)})."
+        msg = T('limit_set', item=item, size=size, limit=int(args[2]), taken=_taken(item, size))
     else:
-        await update.message.reply_text("الرقم لازم يكون عدد صحيح أو off.")
+        await update.message.reply_text(T('limit_bad_number'))
         return
     _set_setting("limits", limits)
     await commit()
@@ -2134,40 +2655,40 @@ async def cmd_health(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 @admin_only
 async def cmd_backup(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not RESTORE_OK:
-        await update.message.reply_text("⚠️ النسخ الاحتياطي واقف لأن آخر استعادة فشلت. جرب /restore الأول.")
+        await update.message.reply_text(T('backup_paused'))
         return
     await save_data()
     ok = await backup_to_storage(context, force=True, repair=True)
-    await update.message.reply_text("تم رفع نسخة احتياطية ✅" if ok else "❌ فشل رفع النسخة — شوف الـ logs.")
+    await update.message.reply_text(T('backup_done') if ok else T('backup_failed'))
 
 
 @admin_only
 async def cmd_restore(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     result = await restore_from_storage(context.bot)
     texts = {
-        "restored": f"تمت الاستعادة ✅ ({len(DATA['users'])} مستخدم · {len(DATA['applications'])} طلب)",
-        "no_backup": "مفيش نسخة احتياطية متثبتة في جروب التخزين.",
-        "not_configured": "STORAGE_GROUP_ID مش متظبط.",
+        "restored": T('restore_done', users=len(DATA['users']), apps=len(DATA['applications'])),
+        "no_backup": T('restore_none'),
+        "not_configured": T('restore_not_configured'),
     }
-    await update.message.reply_text(texts.get(result, f"❌ {result}"))
+    await update.message.reply_text(texts.get(result, T('restore_failed', result=result)))
 
 
 @admin_only
 async def cmd_setwelcome(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     replied = update.message.reply_to_message
     if not (replied and replied.photo):
-        await update.message.reply_text("ابعت الصورة الأول، وبعدين اعمل ريبلاي عليها بـ /setwelcome")
+        await update.message.reply_text(T('welcome_pic_hint'))
         return
     _set_setting("welcome_photo_id", replied.photo[-1].file_id)
     await commit()
-    await update.message.reply_text("✅ الصورة دي هتظهر قبل رسالة الترحيب.")
+    await update.message.reply_text(T('welcome_pic_set'))
 
 
 @admin_only
 async def cmd_clearwelcome(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     _set_setting("welcome_photo_id", None)
     await commit()
-    await update.message.reply_text("✅ اتشالت صورة الترحيب.")
+    await update.message.reply_text(T('welcome_pic_cleared'))
 
 
 # ── /intro: pick the ASCII intro everybody sees ──────────────────────────────
@@ -2222,7 +2743,7 @@ async def on_intro_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         await q.answer()
         await _delete_intro_previews(context, chat_id, keep=q.message.message_id)
         rows = [[InlineKeyboardButton(lab, callback_data=f"intro:m:{style}:{m}")] for m, lab in INTRO_MODES.items()]
-        rows.append([InlineKeyboardButton(BACK_BTN, callback_data="intro:home")])
+        rows.append([InlineKeyboardButton(T('back_btn'), callback_data="intro:home")])
         await _show(context, chat_id, f"🎬 <b>{INTRO_STYLES[style][0]}</b>\nاختار طريقة العرض 👇", InlineKeyboardMarkup(rows), q.message)
     elif action == "m":                                              # mode chosen -> play it here as a preview
         await q.answer("▶️ بشغّل المعاينة…")
@@ -2238,7 +2759,7 @@ async def on_intro_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         kb = InlineKeyboardMarkup([
             [InlineKeyboardButton("✅ اعتمد ده للكل", callback_data=f"intro:set:{style}:{mode}")],
             [InlineKeyboardButton("🔁 شغّله تاني", callback_data=f"intro:m:{style}:{mode}")],
-            [InlineKeyboardButton(BACK_BTN, callback_data=f"intro:s:{style}")],
+            [InlineKeyboardButton(T('back_btn'), callback_data=f"intro:s:{style}")],
         ])
         mid = await _show(context, chat_id, text, kb, dots)          # the dots message turns into this question
         if mid not in sent:
@@ -2288,22 +2809,21 @@ async def cmd_search(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     query = " ".join(context.args or []).strip()
     if not query:
         await update.message.reply_text(
-            "🔎 البحث:\n/search رقم الطلب  (مثال: /search 12)\n/search الاسم\n/search رقم التليفون\n"
-            "/search @اليوزر\n/search ID التليجرام")
+            T('search_help'))
         return
     results = _search_apps(query)
     if not results:
-        await update.message.reply_text("مفيش نتايج 🤷")
+        await update.message.reply_text(T('search_none'))
         return
     admin_id = update.effective_user.id
     shown = results[:SEARCH_MAX_CARDS]
     await update.message.reply_text(
-        f"🔎 لقيت {len(results)} نتيجة" + (f" — هعرض أول {SEARCH_MAX_CARDS}" if len(results) > SEARCH_MAX_CARDS else ""))
+        (T('search_found_more', n=len(results), max=SEARCH_MAX_CARDS) if len(results) > SEARCH_MAX_CARDS else T('search_found', n=len(results))) + ("" if len(results) > SEARCH_MAX_CARDS else ""))
     changed = False
     for rec in shown:
         try:
             pending = rec["status"] == "pending"
-            text, truncated = _admin_caption_ex(rec, "🔎 <b>طلب</b>", _decision_footer(rec), pointer=True)
+            text, truncated = _admin_caption_ex(rec, T('title_search'), _decision_footer(rec), pointer=True)
             sent = await _send_card(context.bot, admin_id, rec, text, _review_kb(rec) if pending else None)
             if pending:      # this card becomes the live one: the older card of this admin loses its buttons
                 old = (rec.get("admin_msgs") or {}).get(str(admin_id))
@@ -2319,9 +2839,9 @@ async def cmd_search(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         except Exception as e:
             log.error("Couldn't send search result #%s: %s", rec["id"], e)
     if len(results) > SEARCH_MAX_CARDS:
-        rest = [f"• #{a['id']} — {_esc(a['name'])} — {_STATUS_SHORT[a['status']]}" for a in results[SEARCH_MAX_CARDS:SEARCH_MAX_CARDS + 30]]
-        more = f"\n… و{len(results) - SEARCH_MAX_CARDS - 30} كمان — دوّر بكلمة أدق" if len(results) > SEARCH_MAX_CARDS + 30 else ""
-        await update.message.reply_text("باقي النتايج (دوّر برقم الطلب عشان تشوف الكارت):\n" + "\n".join(rest) + more,
+        rest = [T('search_row', id=a['id'], name=_esc(a['name']), status=_STATUS_SHORT[a['status']]) for a in results[SEARCH_MAX_CARDS:SEARCH_MAX_CARDS + 30]]
+        more = ("\n" + T('search_more', n=len(results) - SEARCH_MAX_CARDS - 30)) if len(results) > SEARCH_MAX_CARDS + 30 else ""
+        await update.message.reply_text((T('search_rest_title') + "\n") + "\n".join(rest) + more,
                                         parse_mode=ParseMode.HTML)
     if changed:
         await commit()
@@ -2366,24 +2886,16 @@ async def cmd_retry(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     n_edits = await retry_edit_notices(context, min_age=0, ignore_tries=True)
     left_apps = sum(1 for r in DATA["applications"].values() if r["status"] == "pending" and _missing_admins(r))
     left_edits = sum(1 for r in DATA["applications"].values() for e in (r.get("edits") or []) if _edit_missing(e))
-    lines = [f"🔁 اتبعت تاني: {n_apps} طلب · {n_edits} تعديل"]
+    lines = [T('retry_sent', apps=n_apps, edits=n_edits)]
     if left_apps or left_edits:
-        lines.append(f"⚠️ لسه واصلش: {left_apps} طلب · {left_edits} تعديل — اتأكد إن كل أدمن داس /start للبوت.")
+        lines.append(T('retry_left', apps=left_apps, edits=left_edits))
     else:
-        lines.append("✅ مفيش حاجة معلقة.")
+        lines.append(T('retry_none'))
     await update.message.reply_text("\n".join(lines))
 
 
 # ── Corrections after submitting (student side) + "before vs after" to the admins ──
-_EDIT_ERRORS = {
-    "gone": "التعديل مش متاح دلوقتي",
-    "limit": "وصلت للحد الأقصى من التعديلات، كلّم الإدارة 🙏",
-    "same": "دي نفس القيمة الحالية 🙏",
-    "full": "ده خلص ❌ اختار حاجة تانية",
-    "dup_phone": "الرقم ده عليه طلب تاني مسجل 🙏 كلّم الإدارة.",
-    "dup_photo": "الصورة دي اتبعتت قبل كده 🙏 ابعت صورة التحويل الخاصة بيك.",
-    "error": "حصلت مشكلة وإحنا بنسجل التعديل، جرب تاني كمان شوية 🙏",
-}
+_EDIT_ERRORS = _TextMap("edit_err_", ("gone", "limit", "same", "full", "dup_phone", "dup_photo", "error"))
 
 
 def _fmt_edit_value(field: str, v) -> str:
@@ -2393,7 +2905,7 @@ def _fmt_edit_value(field: str, v) -> str:
         return _esc(_item_label(v))
     if field == "pack":
         p = PACKS.get(v)
-        return f"{p['emoji']} {_esc(p['name'])} — {p['price']}ج" if p else _esc(v)
+        return T('edit_value_pack', emoji=p['emoji'], name=_esc(p['name']), price=p['price']) if p else _esc(v)
     return _esc(v)
 
 
@@ -2403,14 +2915,14 @@ def _editpick_kb(rec: dict) -> InlineKeyboardMarkup:
         [b("name"), b("username"), b("phone")],
         [b("item"), b("size"), b("pack")],
         [b("photo")],
-        [InlineKeyboardButton(BACK_BTN, callback_data="eback")],
+        [InlineKeyboardButton(T('back_btn'), callback_data="eback")],
     ])
 
 
 async def _show_editpick(context, chat_id: int, rec: dict, edit=None) -> None:
     """The "which answer do you want to correct?" screen — shared by the /status button and /edit_request."""
     context.user_data["form"] = _new_form("editpick", app_id=rec["id"])
-    text = f"✏️ <b>تعديل طلب #{rec['id']}</b>\n{LINE}\n{_fields_html(rec)}\n{LINE}\nاختار اللي عايز تعدله 👇"
+    text = T('editpick', id=rec['id'], fields=_fields_html(rec))
     context.user_data["form"]["prompt_id"] = await _show(context, chat_id, text, _editpick_kb(rec), edit)
 
 
@@ -2420,39 +2932,38 @@ async def cmd_edit_request(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     chat_id, user_id = update.effective_chat.id, update.effective_user.id
     form = _form(context)
     if form and form["step"] in QUESTION_STEPS + ["confirm"]:       # a booking is half-filled: don't wipe it
-        await update.message.reply_text("إنت في نص تعبئة الحجز 🙏 كمّله الأول، أو ابعت /start عشان تبدأ من جديد.")
+        await update.message.reply_text(T('edit_in_form'), parse_mode=ParseMode.HTML)
         return
     apps = sorted((a for a in DATA["applications"].values()
                    if a["user_id"] == user_id and a["status"] in EDITABLE_STATUSES), key=lambda a: a["id"], reverse=True)[:5]
     if not apps:
-        await update.message.reply_text("مفيش طلب تقدر تعدّله دلوقتي 🤷\nالتعديل متاح للطلبات اللي قيد المراجعة أو المقبولة.")
+        await update.message.reply_text(T('edit_none'), parse_mode=ParseMode.HTML)
         return
     if len(apps) == 1:                                              # only one: straight to "what do you want to change?"
         await _show_editpick(context, chat_id, apps[0])
         return
-    blocks = [f"🧾 <b>طلب #{a['id']}</b> — {ITEM_EMOJI.get(a['item'], '🧥')} {_esc(a['item'])} / {_esc(a['size'])}\n"
-              f"{_status_line(a)}\n🕒 {_fmt_time(a['created_at'])}" for a in apps]
-    kb = InlineKeyboardMarkup([[InlineKeyboardButton(f"{EDIT_BTN} #{a['id']}", callback_data=f"ea:{a['id']}")] for a in apps])
-    await update.message.reply_text("✏️ <b>أنهي طلب عايز تعدّله؟</b>\n" + LINE + "\n" + "\n\n".join(blocks),
+    blocks = [T('status_block', id=a['id'], item_emoji=ITEM_EMOJI.get(a['item'], '🧥'), item=_esc(a['item']), size=_esc(a['size']), pack='', status=_status_line(a), time=_fmt_time(a['created_at'])) for a in apps]
+    kb = InlineKeyboardMarkup([[InlineKeyboardButton(f"{T('edit_btn')} #{a['id']}", callback_data=f"ea:{a['id']}")] for a in apps])
+    await update.message.reply_text((T('edit_which') + "\n") + LINE + "\n" + "\n\n".join(blocks),
                                     parse_mode=ParseMode.HTML, reply_markup=kb)
 
 
 def _edit_prompt(rec: dict, field: str):
     """-> (text, keyboard) asking for the new value of one answer."""
-    head = f"✏️ <b>تعديل {EDIT_LABELS[field]} — طلب #{rec['id']}</b>"
-    back = [InlineKeyboardButton(BACK_BTN, callback_data=f"ea:{rec['id']}")]
+    head = T('edit_head', label=EDIT_LABELS[field], id=rec['id'])
+    back = [InlineKeyboardButton(T('back_btn'), callback_data=f"ea:{rec['id']}")]
     if field == "photo":
-        return f"{head}\n\n{Q_RESEND}", InlineKeyboardMarkup([back])
-    cur = f"الحالي: {_fmt_edit_value(field, rec.get(field))}"
+        return f"{head}\n\n{T('q_resend')}", InlineKeyboardMarkup([back])
+    cur = T('edit_current', value=_fmt_edit_value(field, rec.get(field)))
     if field in ("name", "username", "phone"):
-        return f"{head}\n{cur}\n\nابعت القيمة الجديدة 👇", InlineKeyboardMarkup([back])
+        return (f"{head}\n{cur}\n\n" + T('edit_ask_new')), InlineKeyboardMarkup([back])
     if field == "item":
         labels, per_row, extra = [_item_label(i) for i in ITEMS], 0, ""
     elif field == "size":
         labels = [("❌ " if s != rec["size"] and _is_full(rec["item"], s) else f"{SIZE_EMOJI} ") + s for s in SIZES]
-        per_row, extra = 0, f"\n\n{SIZE_NOTE}"
+        per_row, extra = 0, f"\n\n{T('size_note', size_guide_url=SIZE_GUIDE_URL)}"
     else:
-        labels, per_row, extra = [_pack_label(k) for k in PACK_ORDER], 1, f"\n\n{PACKS_TEXT}"
+        labels, per_row, extra = [_pack_label(k) for k in PACK_ORDER], 1, f"\n\n{T('packs_text')}"
     btns = [InlineKeyboardButton(lab, callback_data=f"ev:{i}") for i, lab in enumerate(labels)]
     per_row = per_row or len(btns)
     rows = [btns[i:i + per_row] for i in range(0, len(btns), per_row)]
@@ -2509,16 +3020,11 @@ def _edit_notice_text(rec: dict, entry: dict) -> str:
     f = entry["field"]
     acct = f" (@{_esc(rec['tg_username'])})" if rec.get("tg_username") else ""
     if f == "photo":
-        body = "⬅️ قبل / ➡️ بعد: الصورتين تحت 👇"
+        body = T('edit_notice_photo')
     else:
-        body = f"⬅️ قبل: {_fmt_edit_value(f, entry.get('before'))}\n➡️ بعد: {_fmt_edit_value(f, entry.get('after'))}"
+        body = T('edit_notice_values', before=_fmt_edit_value(f, entry.get('before')), after=_fmt_edit_value(f, entry.get('after')))
     return (
-        f"✏️ <b>تعديل على طلب #{rec['id']}</b> (تعديل رقم {entry['n']})\n{LINE}\n"
-        f"👤 {_esc(rec['name'])}\n"
-        f'🆔 <a href="tg://user?id={rec["user_id"]}">{_esc(rec.get("tg_full_name") or rec["user_id"])}</a>{acct}\n'
-        f"📌 الحالة: {_STATUS_SHORT[rec['status']]}\n"
-        f"📝 الحقل: <b>{EDIT_LABELS[f]}</b>\n{body}\n{LINE}\n"
-        f"🕒 {_fmt_time(entry['at'])}"
+        T('edit_notice', id=rec['id'], n=entry['n'], name=_esc(rec['name']), user_id=rec["user_id"], full_name=_esc(rec.get("tg_full_name") or rec["user_id"]), acct=acct, status=_STATUS_SHORT[rec['status']], label=EDIT_LABELS[f], body=body, time=_fmt_time(entry['at']))
     )
 
 
@@ -2554,10 +3060,10 @@ async def _send_edit_notice(context, rec: dict, entry: dict, only=None) -> int:
         entry.setdefault("notified", []).append(admin_id)
         got += 1
         if entry["field"] == "photo":
-            for label, kind, fid in (("⬅️ قبل", entry["before_kind"], entry["before_id"]),
-                                     ("➡️ بعد", entry["after_kind"], entry["after_id"])):
+            for label, kind, fid in ((T('edit_before'), entry["before_kind"], entry["before_id"]),
+                                     (T('edit_after'), entry["after_kind"], entry["after_id"])):
                 try:
-                    await _send_media(context.bot, admin_id, kind, fid, f"{label} — طلب #{rec['id']}")
+                    await _send_media(context.bot, admin_id, kind, fid, T('edit_photo_caption', label=label, id=rec['id']))
                 except Exception as e:
                     log.error("Couldn't send the %s picture of #%s to admin %s: %s", label, rec["id"], admin_id, e)
     try:
@@ -2607,9 +3113,9 @@ async def _finish_edit(context, chat_id: int, form: dict, entry_msg, field: str,
         await _delete_messages(context, chat_id, [entry_msg.message_id])
     prompt_id = form.get("prompt_id")
     context.user_data.pop("form", None)
-    text = (f"✅ تم تعديل {EDIT_LABELS[field]} في طلب #{rec['id']}\nالإدارة اتبلغت بالتعديل ❤️‍🔥\n\n"
-            + _receipt(rec, f"طلب الحجز #{rec['id']}", _status_line(rec)))
-    kb = InlineKeyboardMarkup([[InlineKeyboardButton(STATUS_BTN, callback_data="status")]])
+    text = ((T('edit_done', label=EDIT_LABELS[field], id=rec['id']) + "\n\n")
+            + _receipt(rec, T('receipt_title', id=rec['id']), _status_line(rec)))
+    kb = InlineKeyboardMarkup([[InlineKeyboardButton(T('status_btn'), callback_data="status")]])
     target = q.message if q is not None else (SimpleNamespace(text=True, message_id=prompt_id) if prompt_id else None)
     await _show(context, chat_id, text, kb, target)
     new_media = field == "photo"
@@ -2626,17 +3132,352 @@ async def _handle_edit_text(context, chat_id: int, form: dict, msg, text: str) -
     field = form.get("field")
     cleaner = {"name": clean_name, "username": clean_username, "phone": clean_phone}.get(field)
     if cleaner is None:
-        await _warn(context, msg, "الصورة بس هي المقبولة هنا 🙏 ابعت صورة/سكرين شوت التحويل." if field == "photo"
-                    else "اختار من الأزرار اللي تحت 👇")
+        await _warn(context, msg, T('warn_photo_only') if field == "photo"
+                    else T('warn_use_buttons'))
         return
     value = cleaner(text)
     if not value:
-        bad = {"name": "ابعت اسمك الكامل (على الأقل اسمك واسم أبوك) 🙏",
-               "username": "اليوزر مش مظبوط 🙏\nلازم يبقى حروف إنجليزي وأرقام و _ (من 5 لـ 32 حرف). ابعته تاني.",
-               "phone": "الرقم مش مظبوط 🙏 ابعته تاني (أرقام بس)."}
+        bad = {"name": T('warn_name'),
+               "username": T('warn_username'),
+               "phone": T('warn_phone')}
         await _warn(context, msg, bad[field])
         return
     await _finish_edit(context, chat_id, form, msg, field, value)
+
+
+# ── ✍️ Editing the bot's wording from inside Telegram ─────────────────────────
+# An admin reacts ✍️ to any message the bot sent (or sends /texts): the bot opens a prompt for that wording, the admin
+# sends the new text, sees a preview and saves it. The new wording lives in DATA["settings"]["texts"], so it is written
+# to the save file and backed up like everything else. Formatting is kept: bold / italic / links / spoilers / quotes /
+# custom emoji used in the admin's message are stored as Telegram HTML (or the admin starts the message with `html:`).
+_TEXT_EDIT: dict = {}                 # admin id -> {"key", "new", "at"}
+_TEXT_EDIT_TTL = 900                  # seconds an open prompt waits for the new text
+_MSG_KEYS: "OrderedDict" = OrderedDict()   # (chat_id, message_id) -> [text keys that message is made of]
+_MSG_KEYS_MAX = 4000
+
+
+def _track_sent(name: str, args: dict, res) -> None:
+    """After the bot sends/edits a message: remember which editable texts it contains (a text counts when the
+    exact wording it rendered appears in the message or on one of its buttons)."""
+    markup = args.get("reply_markup")
+    labels = [b.text for row in getattr(markup, "inline_keyboard", ()) for b in row]
+    texts = []
+    if name in ("send_message", "edit_message_text"):
+        texts.append(args.get("text") or "")
+    elif name in ("send_photo", "send_document", "edit_message_caption"):
+        texts.append(args.get("caption") or "")
+    elif name == "edit_message_media":
+        texts.append(getattr(args.get("media"), "caption", None) or "")
+    hay = "\n".join(texts + labels)
+    if name.startswith("send_"):
+        chat_id, mid = getattr(res, "chat_id", None), getattr(res, "message_id", None)
+    else:
+        chat_id, mid = args.get("chat_id"), args.get("message_id")
+    if chat_id is None or mid is None:
+        return
+    found: dict = {}
+    for key, out in list(_USED.get(asyncio.current_task()) or []):
+        out = out.strip()
+        pos = hay.find(out) if len(out) >= 2 else -1
+        if pos >= 0:
+            found.setdefault(key, pos)
+    keys = [k for k, _ in sorted(found.items(), key=lambda kv: kv[1])]
+    ident = (int(chat_id), int(mid))
+    if name == "edit_message_reply_markup":      # only the buttons changed: add their texts to what we know
+        old = _MSG_KEYS.get(ident, [])
+        keys = old + [k for k in keys if k not in old]
+    if keys:
+        _MSG_KEYS[ident] = keys
+        _MSG_KEYS.move_to_end(ident)
+        while len(_MSG_KEYS) > _MSG_KEYS_MAX:
+            _MSG_KEYS.popitem(last=False)
+    elif name != "edit_message_reply_markup":
+        _MSG_KEYS.pop(ident, None)
+
+
+def _install_text_tracking() -> None:
+    """Wraps the bot's send/edit methods so every message is linked to the texts it was built from."""
+    from telegram.ext import ExtBot
+    for name in ("send_message", "edit_message_text", "send_photo", "send_document", "edit_message_caption",
+                 "edit_message_media", "edit_message_reply_markup"):
+        orig = getattr(ExtBot, name, None)
+        if orig is None or getattr(orig, "_texts_wrapped", False):
+            continue
+
+        def make(orig=orig, sig=inspect.signature(orig), name=name):
+            @functools.wraps(orig)
+            async def wrapper(self, *a, **kw):
+                res = await orig(self, *a, **kw)
+                try:
+                    _track_sent(name, dict(sig.bind_partial(self, *a, **kw).arguments), res)
+                except Exception:
+                    log.debug("text tracking failed", exc_info=True)
+                return res
+            wrapper._texts_wrapped = True
+            return wrapper
+        setattr(ExtBot, name, make())
+
+
+def _preview(tpl: str, n: int = 34) -> str:
+    s = " ".join(re.sub(r"<[^>]+>", "", html.unescape(tpl)).split())
+    return s[:n] + ("…" if len(s) > n else "")
+
+
+def _has_override(key: str) -> bool:
+    return bool((DATA["settings"].get("texts") or {}).get(key))
+
+
+def _fill_sample(tpl: str, uid: int) -> str:
+    def sub(m):
+        v = m.group(1)
+        return str(uid) if v == "user_id" else SIZE_GUIDE_URL if v == "size_guide_url" else _SAMPLES.get(v, "…")
+    return _PH.sub(sub, tpl)
+
+
+def _validate_text(key: str, new: str):
+    d = _TEXT_DEFS[key]
+    if not new.strip():
+        return "النص فاضي."
+    if len(new) > d["maxlen"]:
+        return f"النص طويل ({len(new)} حرف) — الحد الأقصى هنا {d['maxlen']}."
+    if d["kind"] == "plain":
+        if re.search(r"[<>&]", new):
+            return "النص ده بيظهر من غير تنسيق — ممنوع < > & فيه."
+        if d["single"] and "\n" in new:
+            return "النص ده لازم يكون سطر واحد."
+    unknown = sorted(set(_PH.findall(new)) - set(d["vars"]))
+    if unknown:
+        return "متغيرات مش معروفة: " + " ".join("{" + v + "}" for v in unknown) + "\nالمتاح: " + (
+            " ".join("{" + v + "}" for v in d["vars"]) or "مفيش")
+    return None
+
+
+async def _store_text(bot, key: str, new) -> None:
+    texts = dict(DATA["settings"].get("texts") or {})
+    if new is None or new == _TEXT_DEFS[key]["default"]:
+        texts.pop(key, None)
+    else:
+        texts[key] = new
+    _set_setting("texts", texts)
+    await commit()
+    if key.startswith("cmd_"):
+        await _apply_commands(bot)
+
+
+def _edit_prompt_kb(key: str) -> InlineKeyboardMarkup:
+    rows = []
+    if _has_override(key):
+        rows.append([InlineKeyboardButton("↩️ رجّع الأصلي", callback_data=f"txe:reset:{key}")])
+    rows.append([InlineKeyboardButton("❌ إلغاء", callback_data="txe:cancel")])
+    return InlineKeyboardMarkup(rows)
+
+
+async def _open_text_editor(bot, uid: int, key: str) -> None:
+    d = _TEXT_DEFS[key]
+    _TEXT_EDIT[uid] = {"key": key, "new": None, "at": time.time()}
+    var_lines = "\n".join("• <code>{" + v + "}</code> — " + _esc(_VD.get(v, v)) for v in d["vars"]) or "— مفيش —"
+    if d["kind"] == "html":
+        how = ("التنسيق اللي هتعمله (عريض، مائل، لينك، سبويلر، اقتباس...) هيتحفظ زي ما هو.\n"
+               "ولو عايز تبعت كود HTML جاهز ابدأ الرسالة بـ <code>html:</code>")
+    else:
+        how = "النص ده بيظهر من غير تنسيق (زرار / تنبيه / قايمة) — اكتبه عادي ومن غير &lt; &gt; &amp;."
+    text = (f"✍️ <b>تعديل نص</b>\n📂 {_esc(d['group'])}\n{LINE}\n"
+            f"المتغيرات (سيبها بأقواسها زي ما هي):\n{var_lines}\n{LINE}\n{how}\n\n"
+            f"ابعت النص الجديد في رسالة واحدة (الحد الأقصى {d['maxlen']} حرف) 👇\n"
+            f"النص الحالي في الرسالة اللي تحت — انسخه وعدّل عليه.")
+    await bot.send_message(uid, text, parse_mode=ParseMode.HTML, reply_markup=_edit_prompt_kb(key),
+                           link_preview_options=NO_PREVIEW)
+    tpl = _tpl_of(key)
+    try:
+        if d["kind"] == "html":
+            await bot.send_message(uid, tpl, parse_mode=ParseMode.HTML, link_preview_options=NO_PREVIEW)
+        else:
+            await bot.send_message(uid, tpl)
+    except BadRequest:       # e.g. a link that only makes sense once its {placeholder} is filled in: show the source
+        await bot.send_message(uid, "<pre>" + _esc(tpl) + "</pre>", parse_mode=ParseMode.HTML)
+
+
+async def _text_edit_input(update: Update, context) -> bool:
+    """An admin with an open prompt sent text: it's the new wording. True = consumed."""
+    uid = update.effective_user.id
+    st = _TEXT_EDIT.get(uid)
+    if not st:
+        return False
+    if time.time() - st["at"] > _TEXT_EDIT_TTL:
+        _TEXT_EDIT.pop(uid, None)
+        return False
+    msg, key = update.message, st["key"]
+    d = _TEXT_DEFS[key]
+    raw = msg.text or ""
+    if d["kind"] == "html":
+        new = raw[5:].strip() if raw[:5].lower() == "html:" else (msg.text_html or "").strip()
+    else:
+        new = raw.strip()
+    err = _validate_text(key, new)
+    if err is None:
+        try:     # the preview doubles as a check that Telegram accepts the formatting
+            await context.bot.send_message(uid, _fill_sample(new, uid), link_preview_options=NO_PREVIEW,
+                                           parse_mode=ParseMode.HTML if d["kind"] == "html" else None)
+        except BadRequest as e:
+            err = f"تيليجرام رفض التنسيق: {e}"
+    if err:
+        await msg.reply_text("⚠️ " + err + "\n\nابعت النص تاني، أو اضغط إلغاء.")
+        return True
+    st["new"], st["at"] = new, time.time()
+    missing = sorted(set(d["vars"]) - set(_PH.findall(new)))
+    note = ("\n\n⚠️ المتغيرات دي مش موجودة في نصك: " + " ".join("{" + v + "}" for v in missing)) if missing else ""
+    kb = InlineKeyboardMarkup([[InlineKeyboardButton("✅ احفظ", callback_data="txe:save"),
+                                InlineKeyboardButton("❌ إلغاء", callback_data="txe:cancel")]])
+    await context.bot.send_message(uid, "👆 ده شكل النص الجديد (بقيم تجريبية).\nأحفظه؟" + note, reply_markup=kb)
+    return True
+
+
+def _texts_home():
+    rows = [[InlineKeyboardButton(g, callback_data=f"txe:g:{i}")] for i, g in enumerate(_TEXT_GROUPS)]
+    return ("✍️ <b>نصوص البوت</b>\nاختار القسم، أو حط ✍️ ريأكشن على أي رسالة من البوت عشان تعدّل نصها."
+            "\n✅ = متعدّل."), InlineKeyboardMarkup(rows)
+
+
+def _texts_group(idx: int):
+    group = _TEXT_GROUPS[idx]
+    rows = [[InlineKeyboardButton(("✅ " if _has_override(k) else "") + _preview(_tpl_of(k)) or k,
+                                  callback_data=f"txe:pick:{k}")]
+            for k, d in _TEXT_DEFS.items() if d["group"] == group]
+    rows.append([InlineKeyboardButton("⬅️ الأقسام", callback_data="txe:home")])
+    return f"✍️ <b>{_esc(group)}</b>\nاختار النص اللي عايز تعدّله 👇", InlineKeyboardMarkup(rows)
+
+
+@admin_only
+async def cmd_texts(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    text, kb = _texts_home()
+    await update.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+
+
+async def on_reaction(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """An admin put ✍️ on a message: open the editor for the wording it is made of."""
+    mr = update.message_reaction
+    if mr is None or not _is_admin(mr.user):
+        return
+
+    def has(reactions, emoji: str) -> bool:
+        return any(getattr(r, "emoji", "").replace("\ufe0f", "") == emoji for r in (reactions or ()))
+
+    pen = has(mr.new_reaction, "✍") and not has(mr.old_reaction, "✍")
+    sad = has(mr.new_reaction, "😢") and not has(mr.old_reaction, "😢")      # 😢 = bring back the original wording
+    if not (pen or sad):
+        return
+    uid = mr.user.id
+    keys = _MSG_KEYS.get((mr.chat.id, mr.message_id))
+    try:
+        if sad and keys:
+            changed = [k for k in keys if _has_override(k)]
+            if not changed:
+                await context.bot.send_message(uid, "✅ النص ده أصلاً على وضعه الأصلي.")
+                return
+            for k in changed:
+                await _store_text(context.bot, k, None)
+                if (_TEXT_EDIT.get(uid) or {}).get("key") == k:
+                    _TEXT_EDIT.pop(uid, None)
+            await context.bot.send_message(uid, "↩️ رجع النص الأصلي:\n" + "\n".join("• " + _preview(_tpl_of(k), 60) for k in changed))
+            return
+        if not keys:
+            await context.bot.send_message(uid, "مفيش نص قابل للتعديل في الرسالة دي (أو هي اتبعتت قبل آخر ريستارت).\n"
+                                                "جرّب /texts عشان تشوف كل النصوص.")
+        elif len(keys) == 1:
+            await _open_text_editor(context.bot, uid, keys[0])
+        else:
+            rows = [[InlineKeyboardButton(("✅ " if _has_override(k) else "") + _preview(_tpl_of(k)) or k,
+                                          callback_data=f"txe:pick:{k}")] for k in keys]
+            await context.bot.send_message(uid, "✍️ الرسالة دي مبنية من أكتر من نص — اختار اللي عايز تعدّله 👇",
+                                           reply_markup=InlineKeyboardMarkup(rows))
+    except Exception as e:      # e.g. the admin never pressed /start in a private chat with the bot
+        log.warning("Couldn't open the text editor for admin %s: %s", uid, e)
+
+
+@serialized
+async def on_text_edit_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    q = update.callback_query
+    if not _is_admin(q.from_user):
+        await q.answer(T("popup_denied"), show_alert=True)
+        return
+    uid = q.from_user.id
+    parts = (q.data or "").split(":", 2)
+    action = parts[1] if len(parts) > 1 else ""
+    arg = parts[2] if len(parts) > 2 else ""
+    if action == "pick" and arg in _TEXT_DEFS:
+        await q.answer()
+        await _open_text_editor(context.bot, uid, arg)
+    elif action == "home":
+        await q.answer()
+        text, kb = _texts_home()
+        await q.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+    elif action == "g" and arg.isdigit() and int(arg) < len(_TEXT_GROUPS):
+        await q.answer()
+        text, kb = _texts_group(int(arg))
+        await q.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+    elif action == "cancel":
+        await q.answer()
+        _TEXT_EDIT.pop(uid, None)
+        await q.edit_message_text("❌ اتلغى، مفيش حاجة اتغيّرت.")
+    elif action == "save":
+        st = _TEXT_EDIT.get(uid)
+        if not st or st.get("new") is None:
+            await q.answer("الجلسة انتهت، ابدأ من جديد 🙏", show_alert=True)
+            return
+        key, new = st["key"], st["new"]
+        try:
+            await _store_text(context.bot, key, new)
+        except Exception:
+            log.exception("Couldn't save the new wording of %s", key)
+            await q.answer(T("popup_save_error"), show_alert=True)
+            return
+        _TEXT_EDIT.pop(uid, None)
+        await q.answer("✅ اتحفظ")
+        kb = InlineKeyboardMarkup([[InlineKeyboardButton("✍️ عدّل تاني", callback_data=f"txe:pick:{key}"),
+                                    InlineKeyboardButton("↩️ رجّع الأصلي", callback_data=f"txe:reset:{key}")]])
+        await q.edit_message_text("✅ اتحفظ — النص الجديد شغال من دلوقتي.", reply_markup=kb)
+    elif action == "reset" and arg in _TEXT_DEFS:
+        try:
+            await _store_text(context.bot, arg, None)
+        except Exception:
+            log.exception("Couldn't restore the default wording of %s", arg)
+            await q.answer(T("popup_save_error"), show_alert=True)
+            return
+        _TEXT_EDIT.pop(uid, None)
+        await q.answer("↩️ رجع الأصلي")
+        kb = InlineKeyboardMarkup([[InlineKeyboardButton("✍️ عدّل", callback_data=f"txe:pick:{arg}")]])
+        await q.edit_message_text("↩️ رجع النص الأصلي.", reply_markup=kb)
+    else:
+        await q.answer(T("popup_old_question"))
+
+
+async def _apply_commands(bot) -> None:
+    """The "/" menu: students by default, admins per-chat, the developer gets the extra tools."""
+    try:
+        await bot.set_my_commands(_student_commands(), scope=BotCommandScopeAllPrivateChats())
+        for admin_id in ADMIN_IDS:
+            cmds = _developer_commands() if admin_id == DEVELOPER_ID else _admin_commands()
+            await bot.set_my_commands(cmds, scope=BotCommandScopeChat(admin_id))
+    except Exception as e:
+        log.warning("Couldn't set the command menu: %s", e)
+
+
+def _cmd(name: str) -> BotCommand:
+    return BotCommand(name, T("cmd_" + name))
+
+
+def _student_commands() -> list:
+    return [_cmd("start"), _cmd("status"), _cmd("edit_request")]
+
+
+def _admin_commands() -> list:
+    return _student_commands() + [_cmd(n) for n in ("pending", "summary", "stats", "export", "open", "close", "limit",
+                                                    "backup", "restore", "setwelcome", "clearwelcome", "search",
+                                                    "retry", "texts", "excel")]
+
+
+def _developer_commands() -> list:
+    return _admin_commands() + [_cmd("health"), _cmd("intro")]
 
 
 # ── Background work ───────────────────────────────────────────────────────────
@@ -2659,11 +3500,11 @@ async def housekeeping(ctx) -> None:
                   if a["status"] == "pending" and (a.get("updated_at") or a["created_at"]) <= limit.isoformat(timespec="seconds")),
                  key=lambda a: a["id"])
     if old:
-        lines = [f"#{a['id']} — {_esc(a['name'])} ({_fmt_time(a['created_at'])})" for a in old[:15]]
-        more = f"\n… و{len(old) - 15} كمان" if len(old) > 15 else ""
+        lines = [T('reminder_row', id=a['id'], name=_esc(a['name']), time=_fmt_time(a['created_at'])) for a in old[:15]]
+        more = ("\n" + T('more_n', n=len(old) - 15)) if len(old) > 15 else ""
         await alert_admins(ctx.bot, "pending_reminder",
-                           f"⏰ {len(old)} طلب لسه معلق من أكتر من {REMINDER_AFTER_HOURS:g} ساعة:\n" + "\n".join(lines) + more
-                           + "\n\nابعت /pending عشان تراجعهم.", every=REMINDER_AFTER_HOURS * 3600)
+                           (T('reminder_title', n=len(old), hours=f"{REMINDER_AFTER_HOURS:g}") + "\n") + "\n".join(lines) + more
+                           + ("\n\n" + T('reminder_footer')), every=REMINDER_AFTER_HOURS * 3600)
 
 
 async def _maintenance_loop(app) -> None:
@@ -2704,21 +3545,7 @@ async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
     log.error("Unhandled error", exc_info=context.error)
 
 
-STUDENT_COMMANDS = [BotCommand("start", "ابدأ الحجز"), BotCommand("status", "حالة طلبي"),
-                    BotCommand("edit_request", "طلب تعديل على حجزك")]
-ADMIN_COMMANDS = STUDENT_COMMANDS + [
-    BotCommand("pending", "الطلبات المعلقة"), BotCommand("summary", "ملخص الطلبات والمقاسات"),
-    BotCommand("stats", "أرقام سريعة"), BotCommand("export", "تصدير الطلبات CSV"),
-    BotCommand("open", "فتح الحجز"), BotCommand("close", "قفل الحجز"), BotCommand("limit", "حد المقاسات"),
-    BotCommand("backup", "نسخة احتياطية الآن"), BotCommand("restore", "استعادة"),
-    BotCommand("setwelcome", "صورة الترحيب (ريبلاي على صورة)"), BotCommand("clearwelcome", "شيل صورة الترحيب"),
-    BotCommand("search", "بحث برقم الطلب / الاسم / الرقم / اليوزر"),
-    BotCommand("retry", "إعادة إرسال الإشعارات الفاشلة"),
-]
-DEVELOPER_COMMANDS = ADMIN_COMMANDS + [
-    BotCommand("health", "حالة البوت"),
-    BotCommand("intro", "إعداد ومعاينة إنترو ASCII"),
-]
+
 
 
 async def post_init(app: Application) -> None:
@@ -2728,18 +3555,12 @@ async def post_init(app: Application) -> None:
         for admin_id in ADMIN_IDS:
             try:
                 await app.bot.send_message(
-                    admin_id, f"⚠️ الاستعادة من جروب التخزين فشلت:\n{result}\nالنسخ الاحتياطي واقف لحد ما /restore تنجح.")
+                    admin_id, T('startup_restore_failed', result=result))
             except Exception:
                 pass
     if not ADMIN_IDS:
         log.warning("ADMIN_IDS is empty: applications will be saved as pending but no admin can accept them.")
-    try:      # Telegram scopes: students by default, admins per-chat, developer gets the extra tools.
-        await app.bot.set_my_commands(STUDENT_COMMANDS, scope=BotCommandScopeAllPrivateChats())
-        for admin_id in ADMIN_IDS:
-            commands = DEVELOPER_COMMANDS if admin_id == DEVELOPER_ID else ADMIN_COMMANDS
-            await app.bot.set_my_commands(commands, scope=BotCommandScopeChat(admin_id))
-    except Exception as e:
-        log.warning("Couldn't set the command menu: %s", e)
+    await _apply_commands(app.bot)
     request_backup(urgent=False)   # the first loop pass uploads only if something differs from the restored backup
     app.bot_data["maintenance_task"] = asyncio.create_task(_maintenance_loop(app))
 
@@ -2777,15 +3598,19 @@ def main() -> None:
         builder = builder.rate_limiter(AIORateLimiter(overall_max_rate=25, max_retries=3))
     except Exception as e:
         log.warning("Rate limiter not active (%s) — install python-telegram-bot[rate-limiter].", e)
+    _install_text_tracking()      # links every sent message to the texts it is made of (for ✍️)
     app = builder.build()
     private = filters.ChatType.PRIVATE
     for name, fn in (("start", start), ("status", cmd_status), ("pending", cmd_pending), ("summary", cmd_summary),
                      ("stats", cmd_stats), ("export", cmd_export), ("open", cmd_open), ("close", cmd_close),
                      ("limit", cmd_limit), ("health", cmd_health), ("backup", cmd_backup), ("restore", cmd_restore),
                      ("setwelcome", cmd_setwelcome), ("clearwelcome", cmd_clearwelcome),
-                     ("search", cmd_search), ("retry", cmd_retry), ("intro", cmd_intro), ("edit_request", cmd_edit_request)):
+                     ("search", cmd_search), ("retry", cmd_retry), ("intro", cmd_intro), ("edit_request", cmd_edit_request),
+                     ("texts", cmd_texts), ("excel", cmd_excel)):
         app.add_handler(CommandHandler(name, fn, filters=private))
     app.add_handler(CallbackQueryHandler(on_admin_callback, pattern=r"^adm:"))
+    app.add_handler(CallbackQueryHandler(on_text_edit_callback, pattern=r"^txe:"))
+    app.add_handler(MessageReactionHandler(on_reaction))        # ✍️ on a bot message = edit its wording
     app.add_handler(CallbackQueryHandler(on_intro_callback, pattern=r"^intro:"))
     app.add_handler(CallbackQueryHandler(on_callback))
     app.add_handler(MessageHandler(private & (filters.PHOTO | filters.Document.IMAGE), on_image))
